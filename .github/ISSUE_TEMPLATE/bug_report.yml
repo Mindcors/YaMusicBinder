@@ -1,0 +1,39 @@
+name: Ошибка
+description: Сообщить о проблеме с горячими клавишами, плеером или запуском.
+body:
+  - type: markdown
+    attributes:
+      value: Удалите из текста и снимков экрана личные пути, данные аккаунта и токены.
+  - type: textarea
+    id: versions
+    attributes:
+      label: Версии и язык
+      description: Укажите версии YaMusicBinder, Windows и настольной Яндекс Музыки, а также язык плеера.
+    validations:
+      required: true
+  - type: dropdown
+    id: player
+    attributes:
+      label: Состояние Яндекс Музыки
+      options:
+        - Окно открыто
+        - Окно свёрнуто
+        - В трее
+        - Плеер закрыт
+        - Не зависит от состояния
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как воспроизвести
+      description: Опишите действия по порядку. Если затронуты горячие клавиши, укажите сочетание и команду.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Ожидаемый и фактический результат
+      description: Что должно было произойти и что произошло? Если появилась ошибка, укажите её текст.
+    validations:
+      required: true

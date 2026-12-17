@@ -1,0 +1,516 @@
+use super::draw::*;
+use crate::hotkeys::{Action, Shortcut};
+use crate::settings::{Settings, Startup};
+use windows_sys::Win32::Graphics::Gdi::{DT_CENTER, DT_LEFT, DT_RIGHT, DT_WORDBREAK, HDC};
+
+pub const MINIMIZE: usize = 1;
+pub const HIDE: usize = 2;
+pub const SWITCH: usize = 3;
+pub const ROW: usize = 4;
+pub const MODE: usize = 8;
+pub const TRAY: usize = 11;
+const STATUS: usize = 12;
+const KEY_ERROR: usize = 13;
+const START_ERROR: usize = 14;
+const HEADING: usize = 15;
+const START: usize = 16;
+pub const COUNT: usize = 17;
+
+#[derive(Clone, Default, PartialEq)]
+pub struct View {
+    pub settings: Settings,
+    pub recording: Option<Action>,
+    pub connected: bool,
+    pub mode: Startup,
+    pub key_error: String,
+    pub start_error: String,
+}
+
+impl View {
+    fn status(&self) -> &'static str {
+        if !self.settings.enabled {
+            "Горячие клавиши выключены"
+        } else if self.connected {
+            "Яндекс Музыка запущена"
+        } else {
+            "Яндекс Музыка не запущена"
+        }
+    }
+
+    pub fn label(&self, id: usize) -> String {
+        match id {
+            MINIMIZE => "Свернуть",
+            HIDE => "Скрыть в трей",
+            SWITCH | HEADING => "Горячие клавиши",
+            ROW..MODE => {
+                let action = Action::ALL[id - ROW];
+                return if self.recording == Some(action) {
+                    format!(
+                        "Нажмите клавишу для команды «{}». Esc для отмены.",
+                        action.label()
+                    )
+                } else {
+                    format!(
+                        "Изменить клавиши для команды «{}», {}",
+                        action.label(),
+                        self.settings.keys[id - ROW]
+                    )
+                };
+            }
+            MODE..TRAY => Startup::ALL[id - MODE].label(),
+            TRAY => "В трей",
+            STATUS => self.status(),
+            KEY_ERROR => &self.key_error,
+            START_ERROR => &self.start_error,
+            START => "Запуск",
+            _ => "",
+        }
+        .to_owned()
+    }
+}
+
+struct Row {
+    caps: Vec<(String, Area)>,
+    stacked: bool,
+    height: f32,
+}
+
+impl Row {
+    fn new(dc: HDC, fonts: &Fonts, width: f32, action: Action, key: Shortcut) -> Self {
+        let mut caps: Vec<_> = key
+            .caps()
+            .into_iter()
+            .map(|text| {
+                let width = (fonts.width(dc, Face::Strong, &text) + 20.).max(34.);
+                (text, Area::new(0., 0., width, 34.))
+            })
+            .collect();
+        let label = fonts.width(dc, Face::Body, action.label());
+        let keys = caps.iter().map(|v| v.1.width + 6.).sum::<f32>() - 6.;
+        let stacked = width < 360. || 50. + label + 12. + keys + 52. > width;
+        let mut x = if stacked { 17. } else { width - 52. - keys };
+        let mut y = if stacked { 46. } else { 15. };
+        for (_, rect) in &mut caps {
+            if stacked && x + rect.width > width - 14. {
+                x = 17.;
+                y += 40.;
+            }
+            rect.x = x;
+            rect.y = y;
+            x += rect.width + 6.;
+        }
+        let height = if stacked { y + 46. } else { 64. };
+        Self {
+            caps,
+            stacked,
+            height,
+        }
+    }
+}
+
+pub struct Page {
+    pub view: View,
+    pub fonts: Fonts,
+    pub scale: f32,
+    pub width: f32,
+    pub height: f32,
+    pub areas: [Area; COUNT],
+    rows: [Row; 4],
+    commands: Area,
+    startup: Area,
+}
+
+impl Page {
+    pub fn new(dc: HDC, scale: f32, width: f32, view: View) -> Self {
+        let fonts = Fonts::new(scale);
+        let mut areas = [Area::default(); COUNT];
+        areas[MINIMIZE] = Area::new(width - 92., 4., 44., 44.);
+        areas[HIDE] = Area::new(width - 48., 4., 44., 44.);
+        areas[SWITCH] = Area::new(width - 76., 64., 52., 44.);
+        areas[HEADING] = Area::new(24., 64., width - 108., 44.);
+        let inner = width - 48.;
+        let rows = Action::ALL.map(|action| {
+            Row::new(
+                dc,
+                &fonts,
+                inner - 8.,
+                action,
+                view.settings.keys[action as usize],
+            )
+        });
+        let mut y = 128.;
+        for (i, row) in rows.iter().enumerate() {
+            areas[ROW + i] = Area::new(28., y, inner - 8., row.height);
+            y += row.height + 1.;
+        }
+        y += 3.;
+        let commands = Area::new(24., 124., inner, y - 124.);
+        let error = |y: &mut f32, message: &str| {
+            if message.is_empty() {
+                return Area::default();
+            }
+            *y += 8.;
+            let h = fonts.height(dc, message, inner);
+            let area = Area::new(24., *y, inner, h);
+            *y += h;
+            area
+        };
+        areas[KEY_ERROR] = error(&mut y, &view.key_error);
+        y += 24.;
+        areas[START] = Area::new(24., y, inner, 27.);
+        y += 39.;
+        let segment_height = if width < 404. { 54. } else { 44. };
+        let startup = Area::new(24., y, inner, segment_height + 8.);
+        let mut x = 28.;
+        for (i, ratio) in [1., 1.15, 1.65].into_iter().enumerate() {
+            let w = (inner - 8.) * ratio / 3.8;
+            areas[MODE + i] = Area::new(x, y + 4., w, segment_height);
+            x += w;
+        }
+        y += startup.height;
+        areas[START_ERROR] = error(&mut y, &view.start_error);
+        y += 28.;
+        let status_width = inner - 121.;
+        let h = fonts.height(dc, view.status(), status_width - 32.).max(44.);
+        areas[STATUS] = Area::new(24., y, status_width, h);
+        areas[TRAY] = Area::new(width - 133., y + (h - 44.) / 2., 109., 44.);
+        let height = y + h + 24.;
+        Self {
+            view,
+            fonts,
+            scale,
+            width,
+            height,
+            areas,
+            rows,
+            commands,
+            startup,
+        }
+    }
+
+    pub fn background(&self, c: &Canvas<'_>, scroll: f32) {
+        c.clear(BACKGROUND);
+        let y = 14. - scroll;
+        c.circle(24., y, 24., ACCENT);
+        for (i, (a, b)) in [(12., 15.), (8., 17.), (5., 19.), (7., 16.), (10., 13.)]
+            .into_iter()
+            .enumerate()
+        {
+            let x = 29.3 + i as f32 * 3.35;
+            c.line(
+                [(x + (12. - a) * 0.21, y + a), (x + (12. - b) * 0.21, y + b)],
+                BACKGROUND,
+                2.1,
+            );
+        }
+        c.text(
+            "YaMusicBinder",
+            Area::new(58., -scroll, self.width - 152., 52.),
+            Face::Strong,
+            TEXT,
+            DT_LEFT,
+        );
+        for (panel, radius) in [(self.commands, 16.), (self.startup, 14.)] {
+            c.rect(
+                Area {
+                    y: panel.y - scroll,
+                    ..panel
+                },
+                radius,
+                PANEL,
+            );
+        }
+        for area in &self.areas[ROW + 1..MODE] {
+            c.rect(
+                Area::new(44., area.y - scroll - 1., self.width - 88., 1.),
+                0.,
+                CAP,
+            );
+        }
+    }
+
+    pub fn control(&self, c: &Canvas<'_>, id: usize, hot: bool, pressed: bool, focused: bool) {
+        let area = self.areas[id];
+        let (w, h) = (area.width, area.height);
+        let rect = Area::new(0., 0., w, h);
+        c.clear(BACKGROUND);
+        if (ROW..TRAY).contains(&id) {
+            let panel = if id < MODE {
+                self.commands
+            } else {
+                self.startup
+            };
+            c.rect(
+                Area::new(
+                    panel.x - area.x,
+                    panel.y - area.y,
+                    panel.width,
+                    panel.height,
+                ),
+                if id < MODE { 16. } else { 14. },
+                PANEL,
+            );
+        }
+        if hot && id <= TRAY && id != SWITCH {
+            c.rect(rect, 11., if pressed { CAP } else { HOVER });
+        }
+        match id {
+            MINIMIZE => c.line([(16., 22.), (28., 22.)], MUTED, 1.5),
+            HIDE => {
+                c.line([(16.5, 16.5), (27.5, 27.5)], MUTED, 1.6);
+                c.line([(27.5, 16.5), (16.5, 27.5)], MUTED, 1.6);
+            }
+            SWITCH => {
+                let on = self.view.settings.enabled;
+                let color = match (on, hot) {
+                    (true, true) => 0xffe678,
+                    (true, false) => ACCENT,
+                    (false, true) => 0xa1a1a1,
+                    _ => 0x858585,
+                };
+                c.rect(Area::new(0., 8., 52., 28.), 14., color);
+                let d = if pressed { 24. } else { 20. };
+                c.rect(
+                    Area::new(if on { 48. - d } else { 4. }, 12., d, 20.),
+                    10.,
+                    if on { BACKGROUND } else { TEXT },
+                );
+            }
+            ROW..MODE => self.shortcut(c, id - ROW, w, h),
+            MODE..TRAY => {
+                let mode = Startup::ALL[id - MODE];
+                let selected = self.view.mode == mode;
+                if selected {
+                    c.rect(rect, 10., if pressed { EDGE } else { CAP });
+                }
+                let style = if selected { Face::Strong } else { Face::Small };
+                let wrap = h > 44.
+                    && (mode == Startup::WithMusic || (mode == Startup::Windows && w < 76.));
+                let (bounds, align) = if wrap {
+                    (
+                        Area::new(2., (h - 38.) / 2., w - 4., 40.),
+                        DT_CENTER | DT_WORDBREAK,
+                    )
+                } else {
+                    (rect, DT_CENTER)
+                };
+                c.text(
+                    mode.label(),
+                    bounds,
+                    style,
+                    if selected { TEXT } else { MUTED },
+                    align,
+                );
+            }
+            TRAY => {
+                c.rect(
+                    rect,
+                    12.,
+                    if pressed {
+                        0xeabd38
+                    } else if hot {
+                        0xffe678
+                    } else {
+                        ACCENT
+                    },
+                );
+                c.line(
+                    [(20., 24.), (20., 29.), (36., 29.), (36., 24.)],
+                    BACKGROUND,
+                    1.8,
+                );
+                c.line([(28., 14.), (28., 24.)], BACKGROUND, 1.8);
+                c.line([(24., 20.), (28., 24.), (32., 20.)], BACKGROUND, 1.8);
+                c.text(
+                    "В трей",
+                    Area::new(46., 0., w - 48., h),
+                    Face::Strong,
+                    BACKGROUND,
+                    DT_LEFT,
+                );
+            }
+            HEADING => c.text(
+                "Горячие клавиши",
+                rect,
+                if self.width < 394. {
+                    Face::Section
+                } else {
+                    Face::Title
+                },
+                TEXT,
+                DT_LEFT,
+            ),
+            START => c.text("Запуск", rect, Face::Section, TEXT, DT_LEFT),
+            STATUS => {
+                let active = self.view.connected && self.view.settings.enabled;
+                for (i, d) in [2., 6., 9., 4., 7.].into_iter().enumerate() {
+                    let x = 2. + i as f32 * 4.5;
+                    let a = if active { d } else { 1. };
+                    c.line(
+                        [(x, h / 2. - a), (x, h / 2. + a)],
+                        if active { ACCENT } else { MUTED },
+                        2.6,
+                    );
+                }
+                let wrap = w < 283.;
+                let bounds = Area::new(32., if wrap { 3. } else { 0. }, w - 32., h);
+                c.text(
+                    self.view.status(),
+                    bounds,
+                    Face::Small,
+                    MUTED,
+                    if wrap { DT_WORDBREAK } else { DT_LEFT },
+                );
+            }
+            KEY_ERROR | START_ERROR => c.text(
+                &self.view.label(id),
+                rect,
+                Face::Small,
+                WARNING,
+                DT_LEFT | DT_WORDBREAK,
+            ),
+            _ => {}
+        }
+        if focused {
+            let primary = id == TRAY;
+            c.outline(
+                rect.inset(if primary { 3. } else { 2. }),
+                10.,
+                if primary { BACKGROUND } else { TEXT },
+                2.,
+            );
+        }
+    }
+
+    fn shortcut(&self, c: &Canvas<'_>, index: usize, w: f32, h: f32) {
+        let action = Action::ALL[index];
+        let row = &self.rows[index];
+        let top = if row.stacked { 12. } else { (h - 24.) / 2. };
+        icon(c, action, 14., top);
+        c.text(
+            action.label(),
+            Area::new(50., top - 2., w - 94., 28.),
+            Face::Body,
+            TEXT,
+            DT_LEFT,
+        );
+        if self.view.recording == Some(action) {
+            let x = if row.stacked { 14. } else { w - 174. };
+            let y = if row.stacked { 42. } else { 12. };
+            let align = if row.stacked { DT_LEFT } else { DT_RIGHT };
+            c.text(
+                "Нажмите клавишу",
+                Area::new(x, y, 160., 20.),
+                Face::Small,
+                ACCENT,
+                align,
+            );
+            c.text(
+                "Esc для отмены",
+                Area::new(x, y + 20., 160., 20.),
+                Face::Small,
+                MUTED,
+                align,
+            );
+            return;
+        }
+        for (text, area) in &row.caps {
+            c.rect(*area, 8., EDGE);
+            c.rect(
+                Area {
+                    height: area.height - 3.,
+                    ..area.inset(1.)
+                },
+                7.,
+                CAP,
+            );
+            c.text(text, *area, Face::Strong, TEXT, DT_CENTER);
+        }
+        let x = w - 32.;
+        let y = top + 3.;
+        c.line(
+            [
+                (x + 2., y + 12.),
+                (x + 12., y + 2.),
+                (x + 14., y + 1.),
+                (x + 17., y + 4.),
+                (x + 16., y + 6.),
+                (x + 6., y + 16.),
+                (x + 1., y + 17.),
+                (x + 2., y + 12.),
+            ],
+            MUTED,
+            1.6,
+        );
+        c.line([(x + 10.5, y + 3.5), (x + 14.5, y + 7.5)], MUTED, 1.6);
+    }
+}
+
+fn icon(c: &Canvas<'_>, action: Action, x: f32, y: f32) {
+    let path = Path::new();
+    if matches!(action, Action::Like | Action::Dislike) {
+        path.curve(
+            (x + 12., y + 21.),
+            (x + 9., y + 18.3),
+            (x + 2., y + 14.),
+            (x + 2., y + 8.2),
+        );
+        path.curve(
+            (x + 2., y + 8.2),
+            (x + 2., y + 3.2),
+            (x + 8., y + 1.3),
+            (x + 12., y + 5.9),
+        );
+        path.curve(
+            (x + 12., y + 5.9),
+            (x + 16., y + 1.3),
+            (x + 22., y + 3.2),
+            (x + 22., y + 8.2),
+        );
+        path.curve(
+            (x + 22., y + 8.2),
+            (x + 22., y + 14.),
+            (x + 15., y + 18.3),
+            (x + 12., y + 21.),
+        );
+        c.fill(
+            &path,
+            if action == Action::Like {
+                ACCENT
+            } else {
+                MUTED
+            },
+        );
+        if action == Action::Dislike {
+            c.line(
+                [
+                    (x + 12., y + 3.),
+                    (x + 10.7, y + 12.),
+                    (x + 13.5, y + 12.8),
+                    (x + 12., y + 22.),
+                ],
+                PANEL,
+                2.2,
+            );
+        }
+    } else {
+        let at = |u: f32, v: f32| (x + if action == Action::Next { 24. - u } else { u }, y + v);
+        c.rect(
+            Area::new(
+                at(if action == Action::Next { 6. } else { 3. }, 0.).0,
+                y + 4.,
+                3.,
+                16.,
+            ),
+            1.,
+            MUTED,
+        );
+        path.curve(at(8., 13.), at(6.5, 12.), at(6.5, 12.), at(8., 11.));
+        path.line(at(8., 11.), at(19., 4.2));
+        path.curve(at(19., 4.2), at(21., 3.), at(21., 4.), at(21., 5.5));
+        path.line(at(21., 5.5), at(21., 18.5));
+        path.curve(at(21., 18.5), at(21., 20.), at(21., 21.), at(19., 19.8));
+        path.line(at(19., 19.8), at(8., 13.));
+        c.fill(&path, MUTED);
+    }
+}

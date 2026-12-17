@@ -1,0 +1,449 @@
+use crate::hotkeys::{Action, Hotkeys, Shortcut, held_modifiers, is_modifier};
+use crate::platform::{self, Tray};
+use crate::player::{self, Player};
+use crate::settings::{Settings, Startup};
+use crate::ui::{Event, View, Window};
+use std::env;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::path::PathBuf;
+use std::ptr::null_mut;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const POLL: Duration = Duration::from_secs(2);
+
+struct Job {
+    handle: JoinHandle<Result<(), &'static str>>,
+    cancelled: Arc<AtomicBool>,
+    deadline: Instant,
+}
+
+impl Job {
+    fn start(pid: u32, action: Action) -> std::io::Result<Self> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let handle = thread::Builder::new().spawn(move || player::send(pid, action, &flag))?;
+        Ok(Self {
+            handle,
+            cancelled,
+            deadline: Instant::now() + Duration::from_secs(5),
+        })
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+struct App {
+    hotkeys: Hotkeys,
+    tray: Tray,
+    show_tray: bool,
+    view: View,
+    window: Option<Window>,
+    position: Option<POINT>,
+    path: PathBuf,
+    player: Option<Player>,
+    scan: Instant,
+    job: Option<Job>,
+    pressed: Option<Shortcut>,
+}
+
+pub fn run() -> Result<(), String> {
+    let watch = env::args_os().any(|arg| arg == "--watch");
+    let silent = watch || env::args_os().any(|arg| arg == "--tray");
+    let Some(event) = platform::instance(silent)? else {
+        return Ok(());
+    };
+    let path = Settings::path().map_err(|_| "Windows не сообщила путь к локальным настройкам.")?;
+    let tray = Tray::new()?;
+    let mut app = App {
+        hotkeys: Hotkeys::new(tray.hwnd),
+        tray,
+        show_tray: !watch,
+        view: View::default(),
+        window: None,
+        position: None,
+        path,
+        player: None,
+        scan: Instant::now(),
+        job: None,
+        pressed: None,
+    };
+    let error = match Settings::load(&app.path) {
+        Ok(settings) => {
+            app.view.settings = settings;
+            None
+        }
+        Err(_) => {
+            app.view.settings.enabled = false;
+            Some(
+                "Не удалось прочитать настройки. Проверьте сочетания и включите горячие клавиши."
+                    .to_owned(),
+            )
+        }
+    };
+    app.player = Player::find();
+    app.scan = Instant::now() + POLL;
+    app.apply(error);
+    if !silent {
+        app.show()?;
+    } else if !app.view.key_error.is_empty() {
+        app.tray.notify(&app.view.key_error);
+    }
+    app.pump(event)
+}
+
+impl App {
+    fn pump(&mut self, event: OwnedHandle) -> Result<(), String> {
+        loop {
+            let mut handles = [event.as_raw_handle(), null_mut(), null_mut()];
+            let mut count = 1;
+            let mut deadline = None;
+            if let Some(player) = &self.player {
+                handles[count] = player.process.as_raw_handle();
+                count += 1;
+            } else {
+                deadline = Some(self.scan);
+            }
+            if let Some(job) = &self.job {
+                handles[count] = job.handle.as_raw_handle();
+                count += 1;
+                if !job.cancelled.load(Ordering::Acquire) {
+                    deadline = Some(deadline.map_or(job.deadline, |d| d.min(job.deadline)));
+                }
+            }
+            let timeout = deadline.map_or(INFINITE, |d| {
+                d.saturating_duration_since(Instant::now()).as_millis() as u32 + 1
+            });
+            let result = unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    count as u32,
+                    handles.as_ptr(),
+                    timeout,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                )
+            };
+            if result == WAIT_FAILED {
+                return Err("Windows не смогла дождаться события.".into());
+            }
+            if result == WAIT_OBJECT_0 {
+                self.show()?;
+            }
+            self.monitor();
+            let mut msg = MSG::default();
+            while unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                if msg.message == WM_QUIT {
+                    return Ok(());
+                }
+                if msg.hwnd == self.tray.hwnd {
+                    match msg.message {
+                        WM_HOTKEY => {
+                            if let Some(action) = self.hotkeys.command(msg.wParam, msg.lParam) {
+                                self.send(action);
+                            }
+                            continue;
+                        }
+                        platform::OPEN => {
+                            self.show()?;
+                            continue;
+                        }
+                        platform::MENU => {
+                            match self.tray.menu(self.view.settings.enabled) {
+                                1 => self.show()?,
+                                2 => self.handle(Event::Toggle),
+                                3 => return Ok(()),
+                                _ => {}
+                            }
+                            continue;
+                        }
+                        platform::RECREATE | WM_TIMER => {
+                            self.update();
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                if self
+                    .window
+                    .as_ref()
+                    .is_some_and(|window| window.has_target(&msg))
+                {
+                    if self.view.recording.is_some() && self.capture_key(&msg) {
+                        continue;
+                    }
+                    if let Some(event) = self
+                        .window
+                        .as_ref()
+                        .and_then(|window| window.event(&msg, &self.view))
+                    {
+                        self.handle(event);
+                        continue;
+                    }
+                }
+                unsafe {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+    }
+
+    fn monitor(&mut self) {
+        let lost = self.player.as_ref().is_some_and(|p| unsafe {
+            WaitForSingleObject(p.process.as_raw_handle(), 0) == WAIT_OBJECT_0
+        });
+        if lost || (self.player.is_none() && Instant::now() >= self.scan) {
+            self.player = Player::find();
+            self.scan = Instant::now() + POLL;
+            if lost || self.player.is_some() {
+                let error = (!self.view.settings.enabled || self.view.recording.is_some())
+                    .then(|| self.view.key_error.clone());
+                self.apply(error);
+                if !self.view.key_error.is_empty() && self.window.is_none() {
+                    self.tray.notify(&self.view.key_error);
+                }
+            }
+        }
+        let Some(job) = &self.job else {
+            return;
+        };
+        if job.handle.is_finished() {
+            let job = self.job.take().unwrap();
+            let reply = job
+                .handle
+                .join()
+                .unwrap_or(Err("Не удалось выполнить команду."));
+            if !job.cancelled.load(Ordering::Acquire) {
+                self.result(reply);
+            }
+        } else if Instant::now() >= job.deadline && !job.cancelled.load(Ordering::Acquire) {
+            job.cancel();
+            self.result(Err(player::TIMEOUT));
+        }
+    }
+
+    fn send(&mut self, action: Action) {
+        if self.job.is_some() {
+            self.monitor();
+        }
+        if self.job.is_some() || !self.view.settings.enabled || self.view.recording.is_some() {
+            return;
+        }
+        if let Some(player) = &self.player {
+            match Job::start(player.pid, action) {
+                Ok(job) => self.job = Some(job),
+                Err(_) => self.result(Err("Не удалось запустить обработку команды.")),
+            }
+        }
+    }
+
+    fn result(&mut self, reply: Result<(), &'static str>) {
+        if let Err(message) = reply {
+            if self.window.as_ref().is_none_or(|window| window.minimized()) {
+                self.tray.notify(message);
+            }
+            self.view.key_error = message.into();
+            self.update();
+        } else if !self.view.key_error.is_empty() {
+            self.apply(None);
+        }
+    }
+
+    fn update(&mut self) {
+        if self.show_tray {
+            let settings = self.view.settings;
+            let status = if !self.view.connected {
+                "Яндекс Музыка не запущена".to_owned()
+            } else if !settings.enabled {
+                "Горячие клавиши выключены".to_owned()
+            } else if self.view.recording.is_some() {
+                "Запись сочетания".to_owned()
+            } else if !self.view.key_error.is_empty() {
+                "Проверьте настройки".to_owned()
+            } else {
+                let [like, dislike, prev, next] = settings.keys;
+                let tip = format!(
+                    "Нравится  {like}\nНе нравится  {dislike}\nНазад  {prev}\nВперёд  {next}"
+                );
+                if tip.encode_utf16().count() > 113 {
+                    "Горячие клавиши включены".to_owned()
+                } else {
+                    tip
+                }
+            };
+            self.tray.update(&format!("YaMusicBinder\n{status}"));
+        }
+        if let Some(window) = &self.window {
+            window.update(&self.view);
+        }
+    }
+
+    fn apply(&mut self, error: Option<String>) {
+        if let Some(job) = &self.job {
+            job.cancel();
+        }
+        self.view.connected = self.player.is_some();
+        self.show_tray |= self.view.connected;
+        let conflict =
+            if self.view.connected && self.view.settings.enabled && self.view.recording.is_none() {
+                self.hotkeys.bind(self.view.settings.keys)
+            } else {
+                self.hotkeys.release();
+                None
+            };
+        self.view.key_error = error.or(conflict).unwrap_or_default();
+        self.update();
+    }
+
+    fn read_mode(&mut self) {
+        self.view.start_error.clear();
+        match Startup::read() {
+            Ok((mode, same)) => {
+                self.view.mode = mode;
+                if !same {
+                    self.view.start_error="Путь к программе изменился. Выберите «Вручную» и включите автозапуск снова.".into();
+                }
+            }
+            Err(error) => self.view.start_error = error.into(),
+        }
+    }
+
+    fn show(&mut self) -> Result<(), String> {
+        self.read_mode();
+        self.show_tray = true;
+        if self.window.is_none() {
+            self.window = Some(Window::new(self.view.clone(), self.position)?);
+        }
+        self.update();
+        if let Some(window) = &self.window {
+            window.show();
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, action: Option<Action>) {
+        self.pressed = None;
+        self.view.recording = action;
+        self.apply(None);
+    }
+
+    fn handle(&mut self, event: Event) {
+        match event {
+            Event::Handled => {}
+            Event::Hide => {
+                if let Some(window) = self.window.take() {
+                    self.position = Some(window.position());
+                }
+                if self.view.recording.is_some() {
+                    self.record(None);
+                }
+            }
+            Event::Cancel => {
+                if self.view.recording.is_some() {
+                    self.record(None);
+                }
+            }
+            Event::Toggle => self.save(Settings {
+                enabled: !self.view.settings.enabled,
+                ..self.view.settings
+            }),
+            Event::Record(action) => {
+                self.record((self.view.recording != Some(action)).then_some(action))
+            }
+            Event::Special(action, shortcut) => {
+                self.record(Some(action));
+                self.assign(shortcut);
+            }
+            Event::Mode(mode) => {
+                if self.view.recording.is_some() {
+                    self.record(None);
+                }
+                match mode.save() {
+                    Ok(()) => self.read_mode(),
+                    Err(error) => self.view.start_error = error.into(),
+                }
+                self.update();
+            }
+        }
+    }
+
+    fn save(&mut self, settings: Settings) {
+        self.pressed = None;
+        self.view.recording = None;
+        if settings.save(&self.path).is_ok() {
+            self.view.settings = settings;
+            self.apply(None);
+        } else {
+            self.apply(Some("Не удалось сохранить настройки. Проверьте доступ к папке YaMusicBinder в LocalAppData.".into()));
+        }
+    }
+
+    fn assign(&mut self, key: Shortcut) {
+        let Some(action) = self.view.recording else {
+            return;
+        };
+        let next = self
+            .view
+            .settings
+            .assign(action, key)
+            .map_err(String::from)
+            .and_then(|data| self.hotkeys.check(key).map(|()| data));
+        match next {
+            Ok(data) => self.save(data),
+            Err(error) => {
+                self.view.key_error = error;
+                self.update();
+            }
+        }
+    }
+
+    fn capture_key(&mut self, msg: &MSG) -> bool {
+        let key = msg.wParam as u16;
+        match msg.message {
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let flags = held_modifiers();
+                if (key == VK_TAB && matches!(flags, 0 | MOD_SHIFT))
+                    || (key == VK_F4 && flags == MOD_ALT)
+                {
+                    self.record(None);
+                    return false;
+                }
+                if key == VK_ESCAPE && flags == 0 {
+                    self.record(None);
+                } else if msg.lParam & (1 << 30) == 0 && !is_modifier(key) {
+                    self.pressed.get_or_insert(Shortcut::new(flags, key));
+                }
+            }
+            WM_KEYUP | WM_SYSKEYUP => {
+                if key == VK_SNAPSHOT {
+                    self.pressed
+                        .get_or_insert(Shortcut::new(held_modifiers(), key));
+                }
+                if self.pressed.is_some_and(|k| k.key == key) {
+                    let shortcut = self.pressed.take().unwrap();
+                    self.assign(shortcut);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(job) = &self.job {
+            job.cancel();
+        }
+    }
+}

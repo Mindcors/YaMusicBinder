@@ -1,0 +1,36 @@
+name: Проверка Windows
+
+'on':
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Получить исходники
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Подготовить Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+
+      - name: Выбрать стабильную версию
+        run: rustup default stable
+
+      - name: Проверить формат
+        run: cargo fmt --all -- --check
+
+      - name: Проверить код
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: Запустить тесты
+        run: cargo test --locked --release
+
+      - name: Проверить сборку архива
+        shell: pwsh
+        run: ./scripts/package.ps1
