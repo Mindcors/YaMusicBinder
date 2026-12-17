@@ -1,5 +1,5 @@
 use crate::hotkeys::{Action, Hotkeys, Shortcut, held_modifiers, is_modifier};
-use crate::platform::{self, Tray};
+use crate::platform::{self, Tray, TrayCommand};
 use crate::player::{self, Player};
 use crate::settings::{Settings, Startup};
 use crate::ui::{Event, View, Window};
@@ -21,6 +21,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const POLL: Duration = Duration::from_secs(2);
 
 struct Job {
+    pid: u32,
+    action: Action,
     handle: JoinHandle<Result<(), &'static str>>,
     cancelled: Arc<AtomicBool>,
     deadline: Instant,
@@ -32,6 +34,8 @@ impl Job {
         let flag = cancelled.clone();
         let handle = thread::Builder::new().spawn(move || player::send(pid, action, &flag))?;
         Ok(Self {
+            pid,
+            action,
             handle,
             cancelled,
             deadline: Instant::now() + Duration::from_secs(5),
@@ -84,7 +88,7 @@ pub fn run() -> Result<(), String> {
             None
         }
         Err(_) => {
-            app.view.settings.enabled = false;
+            app.view.settings.enabled.fill(false);
             Some(
                 "Не удалось прочитать настройки. Проверьте сочетания и включите горячие клавиши."
                     .to_owned(),
@@ -158,11 +162,16 @@ impl App {
                             continue;
                         }
                         platform::MENU => {
-                            match self.tray.menu(self.view.settings.enabled) {
-                                1 => self.show()?,
-                                2 => self.handle(Event::Toggle),
-                                3 => return Ok(()),
-                                _ => {}
+                            match self.tray.menu(&self.view.settings) {
+                                Some(TrayCommand::Open) => self.show()?,
+                                Some(TrayCommand::Toggle(action)) => {
+                                    self.handle(Event::Toggle(action));
+                                    if !self.view.key_error.is_empty() {
+                                        self.tray.notify(&self.view.key_error);
+                                    }
+                                }
+                                Some(TrayCommand::Exit) => return Ok(()),
+                                None => {}
                             }
                             continue;
                         }
@@ -206,7 +215,7 @@ impl App {
             self.player = Player::find();
             self.scan = Instant::now() + POLL;
             if lost || self.player.is_some() {
-                let error = (!self.view.settings.enabled || self.view.recording.is_some())
+                let error = (!self.view.settings.any_enabled() || self.view.recording.is_some())
                     .then(|| self.view.key_error.clone());
                 self.apply(error);
                 if !self.view.key_error.is_empty() && self.window.is_none() {
@@ -236,7 +245,10 @@ impl App {
         if self.job.is_some() {
             self.monitor();
         }
-        if self.job.is_some() || !self.view.settings.enabled || self.view.recording.is_some() {
+        if self.job.is_some()
+            || !self.view.settings.enabled[action as usize]
+            || self.view.recording.is_some()
+        {
             return;
         }
         if let Some(player) = &self.player {
@@ -264,17 +276,19 @@ impl App {
             let settings = self.view.settings;
             let status = if !self.view.connected {
                 "Яндекс Музыка не запущена".to_owned()
-            } else if !settings.enabled {
+            } else if !settings.any_enabled() {
                 "Горячие клавиши выключены".to_owned()
             } else if self.view.recording.is_some() {
                 "Запись сочетания".to_owned()
             } else if !self.view.key_error.is_empty() {
                 "Проверьте настройки".to_owned()
             } else {
-                let [like, dislike, prev, next] = settings.keys;
-                let tip = format!(
-                    "Нравится  {like}\nНе нравится  {dislike}\nНазад  {prev}\nВперёд  {next}"
-                );
+                let tip = ["Нравится", "Не нравится", "Назад", "Вперёд"]
+                    .into_iter()
+                    .zip(settings.active_keys())
+                    .filter_map(|(label, key)| key.map(|key| format!("{label}  {key}")))
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 if tip.encode_utf16().count() > 113 {
                     "Горячие клавиши включены".to_owned()
                 } else {
@@ -289,18 +303,21 @@ impl App {
     }
 
     fn apply(&mut self, error: Option<String>) {
-        if let Some(job) = &self.job {
+        if let Some(job) = &self.job
+            && (self.player.as_ref().is_none_or(|p| p.pid != job.pid)
+                || !self.view.settings.enabled[job.action as usize]
+                || self.view.recording.is_some())
+        {
             job.cancel();
         }
         self.view.connected = self.player.is_some();
         self.show_tray |= self.view.connected;
-        let conflict =
-            if self.view.connected && self.view.settings.enabled && self.view.recording.is_none() {
-                self.hotkeys.bind(self.view.settings.keys)
-            } else {
-                self.hotkeys.release();
-                None
-            };
+        let conflict = if self.view.connected && self.view.recording.is_none() {
+            self.hotkeys.bind(self.view.settings.active_keys())
+        } else {
+            self.hotkeys.release();
+            None
+        };
         self.view.key_error = error.or(conflict).unwrap_or_default();
         self.update();
     }
@@ -353,10 +370,21 @@ impl App {
                     self.record(None);
                 }
             }
-            Event::Toggle => self.save(Settings {
-                enabled: !self.view.settings.enabled,
-                ..self.view.settings
-            }),
+            Event::Toggle(action) => {
+                let mut settings = self.view.settings;
+                let i = action as usize;
+                settings.enabled[i] = !settings.enabled[i];
+                if settings.enabled[i]
+                    && self.view.connected
+                    && let Err(error) = self.hotkeys.enable(action, settings.keys[i])
+                {
+                    self.pressed = None;
+                    self.view.recording = None;
+                    self.apply(Some(error));
+                    return;
+                }
+                self.save(settings);
+            }
             Event::Record(action) => {
                 self.record((self.view.recording != Some(action)).then_some(action))
             }
@@ -397,7 +425,16 @@ impl App {
             .settings
             .assign(action, key)
             .map_err(String::from)
-            .and_then(|data| self.hotkeys.check(key).map(|()| data));
+            .and_then(|data| {
+                if data.enabled[action as usize] {
+                    if self.view.connected {
+                        self.hotkeys.enable(action, key)?;
+                    } else {
+                        self.hotkeys.check(key)?;
+                    }
+                }
+                Ok(data)
+            });
         match next {
             Ok(data) => self.save(data),
             Err(error) => {

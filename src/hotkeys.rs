@@ -272,10 +272,25 @@ impl Hotkeys {
         Ok(())
     }
 
-    pub fn bind(&mut self, keys: [Shortcut; 4]) -> Option<String> {
-        self.release();
+    pub fn enable(&mut self, action: Action, key: Shortcut) -> Result<(), String> {
+        let mut keys = self.keys;
+        keys[action as usize] = Some(key);
+        self.bind(keys).map_or(Ok(()), Err)
+    }
+
+    pub fn bind(&mut self, keys: [Option<Shortcut>; 4]) -> Option<String> {
+        for (i, current) in self.keys.iter_mut().enumerate() {
+            if *current != keys[i] && current.take().is_some() {
+                unsafe {
+                    UnregisterHotKey(self.hwnd, i as i32 + 1);
+                }
+            }
+        }
         let mut first = None;
         for (i, key) in keys.into_iter().enumerate() {
+            let Some(key) = key.filter(|_| self.keys[i].is_none()) else {
+                continue;
+            };
             match self.register(i as i32 + 1, key) {
                 Ok(()) => self.keys[i] = Some(key),
                 Err(message) => {
@@ -287,13 +302,7 @@ impl Hotkeys {
     }
 
     pub fn release(&mut self) {
-        for (i, key) in self.keys.iter_mut().enumerate() {
-            if key.take().is_some() {
-                unsafe {
-                    UnregisterHotKey(self.hwnd, i as i32 + 1);
-                }
-            }
-        }
+        self.bind([None; 4]);
     }
 
     pub fn command(&self, id: usize, data: isize) -> Option<Action> {

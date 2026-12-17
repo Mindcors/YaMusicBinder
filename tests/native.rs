@@ -17,14 +17,14 @@ fn native_roles() {
         let client: IUIAutomation =
             CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
         let mut matched = 0;
-        for id in 1..=11 {
+        for id in 1..=14 {
             let item = client
                 .ElementFromHandle(HWND(GetDlgItem(root, id)))
                 .unwrap();
             let kind = item.CurrentControlType().unwrap();
             let expected = match id {
-                3 => UIA_CheckBoxControlTypeId,
-                8..=10 => UIA_RadioButtonControlTypeId,
+                7..=10 => UIA_CheckBoxControlTypeId,
+                11..=13 => UIA_RadioButtonControlTypeId,
                 _ => UIA_ButtonControlTypeId,
             };
             let focusable = item.CurrentIsKeyboardFocusable().unwrap().as_bool();
@@ -42,6 +42,6 @@ fn native_roles() {
         }
         drop(client);
         CoUninitialize();
-        assert_eq!(matched, 11);
+        assert_eq!(matched, 14);
     }
 }

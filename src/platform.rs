@@ -1,3 +1,5 @@
+use crate::hotkeys::Action;
+use crate::settings::Settings;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
@@ -146,6 +148,12 @@ pub struct Tray {
     visible: bool,
 }
 
+pub enum TrayCommand {
+    Open,
+    Toggle(Action),
+    Exit,
+}
+
 impl Tray {
     pub fn new() -> Result<Self, String> {
         TASKBAR.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
@@ -202,13 +210,23 @@ impl Tray {
         }
     }
 
-    pub fn menu(&self, enabled: bool) -> usize {
+    pub fn menu(&self, settings: &Settings) -> Option<TrayCommand> {
         let mut menu = Menu::new();
         menu.add(1, "Открыть YaMusicBinder", false);
-        menu.add(2, "Горячие клавиши", enabled);
         menu.separator();
-        menu.add(3, "Выход", false);
-        menu.show(self.hwnd, None)
+        for action in Action::ALL {
+            let i = action as usize;
+            let label = format!("{}\t{}", action.label(), settings.keys[i]);
+            menu.add(3 + i, &label, settings.enabled[i]);
+        }
+        menu.separator();
+        menu.add(2, "Выход", false);
+        match menu.show(self.hwnd, None) {
+            0 => None,
+            1 => Some(TrayCommand::Open),
+            2 => Some(TrayCommand::Exit),
+            id => Action::ALL.get(id - 3).copied().map(TrayCommand::Toggle),
+        }
     }
 }
 

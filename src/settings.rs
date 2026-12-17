@@ -11,7 +11,7 @@ use windows_sys::core::w;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Settings {
-    pub enabled: bool,
+    pub enabled: [bool; 4],
     pub keys: [Shortcut; 4],
 }
 
@@ -20,7 +20,7 @@ const DEFAULT_FLAGS: u32 = MOD_CONTROL | MOD_ALT;
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: [true; 4],
             keys: [VK_F, VK_D, VK_LEFT, VK_RIGHT].map(|key| Shortcut::new(DEFAULT_FLAGS, key)),
         }
     }
@@ -31,18 +31,18 @@ impl Default for Settings {
 struct StoredShortcut {
     modifiers: String,
     key: String,
-}
-
-impl From<Shortcut> for StoredShortcut {
-    fn from(k: Shortcut) -> Self {
-        Self {
-            modifiers: k.modifier_names(),
-            key: k.key_name(false),
-        }
-    }
+    enabled: Option<bool>,
 }
 
 impl StoredShortcut {
+    fn new(key: Shortcut, enabled: bool) -> Self {
+        Self {
+            modifiers: key.modifier_names(),
+            key: key.key_name(false),
+            enabled: Some(enabled),
+        }
+    }
+
     fn decode(self) -> io::Result<Shortcut> {
         Shortcut::parse(&self.modifiers, &self.key).ok_or(io::ErrorKind::InvalidData.into())
     }
@@ -53,7 +53,8 @@ impl StoredShortcut {
 struct Profile {
     like: StoredShortcut,
     dislike: StoredShortcut,
-    enabled: bool,
+    #[serde(rename = "Enabled", skip_serializing)]
+    legacy_enabled: Option<bool>,
     previous: Option<StoredShortcut>,
     next: Option<StoredShortcut>,
 }
@@ -73,13 +74,20 @@ impl Settings {
         };
         let data: Profile =
             serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))?;
-        let like = data.like.decode()?;
-        let dislike = data.dislike.decode()?;
-        let mut keys = [like, dislike, like, like];
-        for (i, key, stored) in [(2, VK_LEFT, data.previous), (3, VK_RIGHT, data.next)] {
+        let mut enabled = [data.legacy_enabled.unwrap_or(true); 4];
+        let mut keys = Self::default().keys;
+        let stored = [
+            Some(data.like),
+            Some(data.dislike),
+            data.previous,
+            data.next,
+        ];
+        for (i, stored) in stored.into_iter().enumerate() {
             if let Some(value) = stored {
+                enabled[i] = value.enabled.unwrap_or(enabled[i]);
                 keys[i] = value.decode()?;
             } else {
+                let key = keys[i].key;
                 keys[i] = [
                     DEFAULT_FLAGS,
                     DEFAULT_FLAGS | MOD_SHIFT,
@@ -87,17 +95,22 @@ impl Settings {
                 ]
                 .into_iter()
                 .map(|flags| Shortcut::new(flags, key))
-                .find(|key| *key != like && *key != dislike)
-                .unwrap();
+                .find(|key| !keys[..i].contains(key))
+                .ok_or(io::ErrorKind::InvalidData)?;
             }
         }
         if keys.iter().enumerate().any(|(i, k)| keys[..i].contains(k)) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(Self {
-            enabled: data.enabled,
-            keys,
-        })
+        Ok(Self { enabled, keys })
+    }
+
+    pub fn any_enabled(&self) -> bool {
+        self.enabled.contains(&true)
+    }
+
+    pub fn active_keys(&self) -> [Option<Shortcut>; 4] {
+        std::array::from_fn(|i| self.enabled[i].then_some(self.keys[i]))
     }
 
     pub fn assign(&self, action: Action, key: Shortcut) -> Result<Self, &'static str> {
@@ -116,11 +129,12 @@ impl Settings {
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        let [like, dislike, previous, next] = self.keys.map(StoredShortcut::from);
+        let [like, dislike, previous, next] =
+            std::array::from_fn(|i| StoredShortcut::new(self.keys[i], self.enabled[i]));
         let data = Profile {
             like,
             dislike,
-            enabled: self.enabled,
+            legacy_enabled: None,
             previous: Some(previous),
             next: Some(next),
         };
@@ -244,6 +258,7 @@ mod tests {
         assert_eq!(Settings::load(&path).unwrap(), Settings::default());
         fs::write(&path, r#"{"Like":{"Modifiers":"Alt, Control","Key":"Left"},"Dislike":{"Modifiers":"None","Key":"NumPad0"},"Enabled":true}"#).unwrap();
         let data = Settings::load(&path).unwrap();
+        assert_eq!(data.enabled, [true; 4]);
         assert_eq!(data.keys[0].key, VK_LEFT);
         assert_eq!(data.keys[2].modifiers, DEFAULT_FLAGS | MOD_SHIFT);
         assert_eq!(data.keys[1], Shortcut::new(0, VK_NUMPAD0));
@@ -253,15 +268,38 @@ mod tests {
             .unwrap();
         next.save(&path).unwrap();
         assert_eq!(Settings::load(&path).unwrap(), next);
-        Settings {
-            enabled: false,
-            ..next
-        }
-        .save(&path)
-        .unwrap();
-        assert!(!Settings::load(&path).unwrap().enabled);
         fs::write(&path, b"{}").unwrap();
         assert!(Settings::load(&path).is_err());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn disabled_legacy_profile_and_individual_switches_round_trip() {
+        let path = env::temp_dir().join(format!(
+            "YaMusicBinder.switches.{}.json",
+            std::process::id()
+        ));
+        fs::write(&path, r#"{"Like":{"Modifiers":"None","Key":"F6"},"Dislike":{"Modifiers":"Alt","Key":"F7"},"Enabled":false}"#).unwrap();
+        let mut settings = Settings::load(&path).unwrap();
+        assert_eq!(settings.active_keys(), [None; 4]);
+        assert!(!settings.any_enabled());
+        assert_eq!(settings.keys[0], Shortcut::new(0, VK_F6));
+        settings.enabled = [false, true, true, false];
+        settings = settings
+            .assign(Action::Next, Shortcut::new(0, VK_F8))
+            .unwrap();
+        settings.save(&path).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(saved.get("Enabled").is_none());
+        assert_eq!(saved["Like"]["Enabled"], false);
+        assert_eq!(saved["Previous"]["Enabled"], true);
+        let restored = Settings::load(&path).unwrap();
+        assert_eq!(restored, settings);
+        assert!(restored.any_enabled());
+        assert_eq!(
+            restored.active_keys(),
+            [None, Some(settings.keys[1]), Some(settings.keys[2]), None]
+        );
         fs::remove_file(path).unwrap();
     }
 

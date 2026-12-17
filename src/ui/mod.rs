@@ -30,7 +30,7 @@ const SCROLL: u32 = WM_APP + 14;
 pub enum Event {
     Handled,
     Hide,
-    Toggle,
+    Toggle(Action),
     Record(Action),
     Cancel,
     Special(Action, Shortcut),
@@ -133,7 +133,7 @@ unsafe extern "system" fn control_proc(
                 InvalidateRect(hwnd, null(), 0);
             }
             WM_LBUTTONDOWN | WM_RBUTTONDOWN => KEYBOARD.set(false),
-            WM_CONTEXTMENU if (ROW..MODE).contains(&id) => {
+            WM_CONTEXTMENU if (ROW..SWITCH).contains(&id) => {
                 PostMessageW(GetParent(hwnd), CONTEXT, id, l);
                 return 0;
             }
@@ -275,7 +275,7 @@ impl Window {
                     w!("STATIC")
                 };
                 let kind = match id {
-                    SWITCH => BS_CHECKBOX,
+                    SWITCH..MODE => BS_CHECKBOX,
                     MODE..TRAY => BS_RADIOBUTTON,
                     _ => BS_PUSHBUTTON,
                 };
@@ -401,9 +401,9 @@ impl Window {
                     if old.as_ref().is_none_or(|p| p.view.label(id) != label) {
                         SetWindowTextW(child, wide(&label).as_ptr());
                     }
-                    if id == SWITCH || (MODE..TRAY).contains(&id) {
-                        let on = if id == SWITCH {
-                            page.view.settings.enabled
+                    if (SWITCH..TRAY).contains(&id) {
+                        let on = if id < MODE {
+                            page.view.settings.enabled[id - SWITCH]
                         } else {
                             id == MODE + page.view.mode as usize
                         };
@@ -535,15 +535,15 @@ impl Window {
                 Event::Cancel
             }
             HIDE | TRAY => Event::Hide,
-            SWITCH => Event::Toggle,
-            ROW..MODE => Event::Record(Action::ALL[id - ROW]),
+            ROW..SWITCH => Event::Record(Action::ALL[id - ROW]),
+            SWITCH..MODE => Event::Toggle(Action::ALL[id - SWITCH]),
             MODE..TRAY => Event::Mode(Startup::ALL[id - MODE]),
             _ => Event::Handled,
         }
     }
 
     fn special(&self, id: usize, l: LPARAM) -> Event {
-        if !(ROW..MODE).contains(&id) {
+        if !(ROW..SWITCH).contains(&id) {
             return Event::Handled;
         }
         let mut menu = Menu::new();
@@ -609,11 +609,14 @@ impl Window {
                         let order = [
                             MINIMIZE,
                             HIDE,
-                            SWITCH,
                             ROW,
+                            SWITCH,
                             ROW + 1,
+                            SWITCH + 1,
                             ROW + 2,
+                            SWITCH + 2,
                             ROW + 3,
+                            SWITCH + 3,
                             MODE + view.mode as usize,
                             TRAY,
                         ];

@@ -69,13 +69,29 @@ fn native_controls_and_errors() {
         );
         window.event(&msg, &view).unwrap()
     };
-    assert!(matches!(clicked(ROW + 3), Event::Record(Action::Next)));
-    assert!(matches!(clicked(SWITCH), Event::Toggle));
+    for (i, action) in Action::ALL.into_iter().enumerate() {
+        assert!(matches!(clicked(ROW + i), Event::Record(a) if a == action));
+        assert!(matches!(clicked(SWITCH + i), Event::Toggle(a) if a == action));
+        assert!(view.label(SWITCH + i).contains(action.label()));
+        let enter = MSG {
+            hwnd: window.controls[SWITCH + i],
+            message: WM_KEYDOWN,
+            wParam: VK_RETURN as usize,
+            ..Default::default()
+        };
+        assert!(matches!(window.event(&enter, &view), Some(Event::Toggle(a)) if a == action));
+    }
     assert!(matches!(clicked(MODE + 1), Event::Mode(Startup::Windows)));
     assert!(matches!(clicked(TRAY), Event::Hide));
     let height = || PAGE.with_borrow(|p| p.as_ref().unwrap().height);
     let initial = height();
     assert_eq!(initial, 602.);
+    view.settings.enabled = [true, false, false, true];
+    window.update(&view);
+    for (i, enabled) in view.settings.enabled.into_iter().enumerate() {
+        let checked = unsafe { SendMessageW(window.controls[SWITCH + i], BM_GETCHECK, 0, 0) };
+        assert_eq!(checked != 0, enabled);
+    }
     for mode in Startup::ALL {
         view.mode = mode;
         window.update(&view);
@@ -128,7 +144,9 @@ fn snapshot(name: &str, view: View, scale: f32, width: f32) {
                         id,
                         false,
                         false,
-                        id == ROW && page.view.recording.is_some(),
+                        page.view
+                            .recording
+                            .is_some_and(|action| id == ROW + action as usize),
                     )
                 },
             );
@@ -168,9 +186,11 @@ fn render() {
     };
     snapshot("main", standard.clone(), 1., 504.);
     snapshot("main-2x", standard, 2., 504.);
-    view.settings.enabled = false;
+    view.settings.enabled = [true, false, true, false];
+    snapshot("mixed", view.clone(), 1., 504.);
+    view.settings.enabled.fill(false);
     snapshot("disabled", view.clone(), 1., 504.);
-    view.settings.enabled = true;
+    view.settings.enabled.fill(true);
     view.recording = Some(Action::Like);
     snapshot("capture", view.clone(), 1., 504.);
     view.key_error = "Эти клавиши уже назначены другой команде. Выберите другие.".to_owned();

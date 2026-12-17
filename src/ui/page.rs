@@ -5,16 +5,16 @@ use windows_sys::Win32::Graphics::Gdi::{DT_CENTER, DT_LEFT, DT_RIGHT, DT_WORDBRE
 
 pub const MINIMIZE: usize = 1;
 pub const HIDE: usize = 2;
-pub const SWITCH: usize = 3;
-pub const ROW: usize = 4;
-pub const MODE: usize = 8;
-pub const TRAY: usize = 11;
-const STATUS: usize = 12;
-const KEY_ERROR: usize = 13;
-const START_ERROR: usize = 14;
-const HEADING: usize = 15;
-const START: usize = 16;
-pub const COUNT: usize = 17;
+pub const ROW: usize = 3;
+pub const SWITCH: usize = ROW + Action::ALL.len();
+pub const MODE: usize = SWITCH + Action::ALL.len();
+pub const TRAY: usize = MODE + Startup::ALL.len();
+const STATUS: usize = TRAY + 1;
+const KEY_ERROR: usize = STATUS + 1;
+const START_ERROR: usize = KEY_ERROR + 1;
+const HEADING: usize = START_ERROR + 1;
+const START: usize = HEADING + 1;
+pub const COUNT: usize = START + 1;
 
 #[derive(Clone, Default, PartialEq)]
 pub struct View {
@@ -28,7 +28,7 @@ pub struct View {
 
 impl View {
     fn status(&self) -> &'static str {
-        if !self.settings.enabled {
+        if !self.settings.any_enabled() {
             "Горячие клавиши выключены"
         } else if self.connected {
             "Яндекс Музыка запущена"
@@ -41,8 +41,12 @@ impl View {
         match id {
             MINIMIZE => "Свернуть",
             HIDE => "Скрыть в трей",
-            SWITCH | HEADING => "Горячие клавиши",
-            ROW..MODE => {
+            HEADING => "Горячие клавиши",
+            SWITCH..MODE => {
+                let action = Action::ALL[id - SWITCH];
+                return format!("Горячие клавиши для команды «{}»", action.label());
+            }
+            ROW..SWITCH => {
                 let action = Action::ALL[id - ROW];
                 return if self.recording == Some(action) {
                     format!(
@@ -81,18 +85,18 @@ impl Row {
             .caps()
             .into_iter()
             .map(|text| {
-                let width = (fonts.width(dc, Face::Strong, &text) + 20.).max(34.);
+                let width = (fonts.width(dc, Face::Strong, &text) + 16.).max(32.);
                 (text, Area::new(0., 0., width, 34.))
             })
             .collect();
         let label = fonts.width(dc, Face::Body, action.label());
         let keys = caps.iter().map(|v| v.1.width + 6.).sum::<f32>() - 6.;
-        let stacked = width < 360. || 50. + label + 12. + keys + 52. > width;
-        let mut x = if stacked { 17. } else { width - 52. - keys };
+        let stacked = width < 360. || 50. + label + 12. + keys + 46. > width;
+        let mut x = if stacked { 14. } else { width - 46. - keys };
         let mut y = if stacked { 46. } else { 15. };
         for (_, rect) in &mut caps {
-            if stacked && x + rect.width > width - 14. {
-                x = 17.;
+            if stacked && x + rect.width > width - 46. {
+                x = 14.;
                 y += 40.;
             }
             rect.x = x;
@@ -126,21 +130,23 @@ impl Page {
         let mut areas = [Area::default(); COUNT];
         areas[MINIMIZE] = Area::new(width - 92., 4., 44., 44.);
         areas[HIDE] = Area::new(width - 48., 4., 44., 44.);
-        areas[SWITCH] = Area::new(width - 76., 64., 52., 44.);
-        areas[HEADING] = Area::new(24., 64., width - 108., 44.);
+        areas[HEADING] = Area::new(24., 64., width - 48., 44.);
         let inner = width - 48.;
+        let row_width = inner - 8. - 64.;
         let rows = Action::ALL.map(|action| {
             Row::new(
                 dc,
                 &fonts,
-                inner - 8.,
+                row_width,
                 action,
                 view.settings.keys[action as usize],
             )
         });
         let mut y = 128.;
         for (i, row) in rows.iter().enumerate() {
-            areas[ROW + i] = Area::new(28., y, inner - 8., row.height);
+            areas[ROW + i] = Area::new(28., y, row_width, row.height);
+            let top = if row.stacked { 2. } else { 10. };
+            areas[SWITCH + i] = Area::new(28. + row_width, y + top, 64., 44.);
             y += row.height + 1.;
         }
         y += 3.;
@@ -220,7 +226,7 @@ impl Page {
                 PANEL,
             );
         }
-        for area in &self.areas[ROW + 1..MODE] {
+        for area in &self.areas[ROW + 1..SWITCH] {
             c.rect(
                 Area::new(44., area.y - scroll - 1., self.width - 88., 1.),
                 0.,
@@ -251,7 +257,7 @@ impl Page {
                 PANEL,
             );
         }
-        if hot && id <= TRAY && id != SWITCH {
+        if hot && id <= TRAY && !(SWITCH..MODE).contains(&id) {
             c.rect(rect, 11., if pressed { CAP } else { HOVER });
         }
         match id {
@@ -260,23 +266,23 @@ impl Page {
                 c.line([(16.5, 16.5), (27.5, 27.5)], MUTED, 1.6);
                 c.line([(27.5, 16.5), (16.5, 27.5)], MUTED, 1.6);
             }
-            SWITCH => {
-                let on = self.view.settings.enabled;
+            SWITCH..MODE => {
+                let on = self.view.settings.enabled[id - SWITCH];
                 let color = match (on, hot) {
                     (true, true) => 0xffe678,
                     (true, false) => ACCENT,
                     (false, true) => 0xa1a1a1,
                     _ => 0x858585,
                 };
-                c.rect(Area::new(0., 8., 52., 28.), 14., color);
-                let d = if pressed { 24. } else { 20. };
+                c.rect(Area::new(8., 10., 44., 24.), 12., color);
+                let d = if pressed { 22. } else { 18. };
                 c.rect(
-                    Area::new(if on { 48. - d } else { 4. }, 12., d, 20.),
-                    10.,
+                    Area::new(if on { 49. - d } else { 11. }, 13., d, 18.),
+                    9.,
                     if on { BACKGROUND } else { TEXT },
                 );
             }
-            ROW..MODE => self.shortcut(c, id - ROW, w, h),
+            ROW..SWITCH => self.shortcut(c, id - ROW, w, h),
             MODE..TRAY => {
                 let mode = Startup::ALL[id - MODE];
                 let selected = self.view.mode == mode;
@@ -342,7 +348,7 @@ impl Page {
             ),
             START => c.text("Запуск", rect, Face::Section, TEXT, DT_LEFT),
             STATUS => {
-                let active = self.view.connected && self.view.settings.enabled;
+                let active = self.view.connected && self.view.settings.any_enabled();
                 for (i, d) in [2., 6., 9., 4., 7.].into_iter().enumerate() {
                     let x = 2. + i as f32 * 4.5;
                     let a = if active { d } else { 1. };
@@ -385,13 +391,16 @@ impl Page {
     fn shortcut(&self, c: &Canvas<'_>, index: usize, w: f32, h: f32) {
         let action = Action::ALL[index];
         let row = &self.rows[index];
+        let enabled = self.view.settings.enabled[index];
+        let color = if enabled { TEXT } else { 0xababab };
         let top = if row.stacked { 12. } else { (h - 24.) / 2. };
-        icon(c, action, 14., top);
+        icon(c, action, 14., top, enabled);
+        let left = if row.stacked { 46. } else { 50. };
         c.text(
             action.label(),
-            Area::new(50., top - 2., w - 94., 28.),
+            Area::new(left, top - 2., w - left, 28.),
             Face::Body,
-            TEXT,
+            color,
             DT_LEFT,
         );
         if self.view.recording == Some(action) {
@@ -424,10 +433,10 @@ impl Page {
                 7.,
                 CAP,
             );
-            c.text(text, *area, Face::Strong, TEXT, DT_CENTER);
+            c.text(text, *area, Face::Strong, color, DT_CENTER);
         }
         let x = w - 32.;
-        let y = top + 3.;
+        let y = if row.stacked { h - 38. } else { top + 3. };
         c.line(
             [
                 (x + 2., y + 12.),
@@ -446,7 +455,7 @@ impl Page {
     }
 }
 
-fn icon(c: &Canvas<'_>, action: Action, x: f32, y: f32) {
+fn icon(c: &Canvas<'_>, action: Action, x: f32, y: f32, enabled: bool) {
     let path = Path::new();
     if matches!(action, Action::Like | Action::Dislike) {
         path.curve(
@@ -475,7 +484,7 @@ fn icon(c: &Canvas<'_>, action: Action, x: f32, y: f32) {
         );
         c.fill(
             &path,
-            if action == Action::Like {
+            if enabled && action == Action::Like {
                 ACCENT
             } else {
                 MUTED
