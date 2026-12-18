@@ -151,7 +151,7 @@ fn action_buttons_follow_the_current_list_and_keyboard_order() {
 }
 
 #[test]
-fn arrows_wrap_in_the_action_list_and_escape_returns_focus_to_the_plus() {
+fn arrows_wrap_in_the_action_list_and_escape_returns_focus_to_the_pencil() {
     let mut view = View {
         managing: true,
         ..View::default()

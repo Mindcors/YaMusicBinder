@@ -83,7 +83,7 @@ impl View {
                     Action::ALL[i].label()
                 );
             }
-            EMPTY => "Нажмите «+», чтобы добавить действие",
+            EMPTY => "Нажмите на карандаш, чтобы добавить действие",
             SWITCH..MODE => {
                 let action = Action::ALL[id - SWITCH];
                 return format!("Горячие клавиши для команды «{}»", action.label());
@@ -383,7 +383,7 @@ impl Page {
             MANAGE if self.view.managing => {
                 c.text("Готово", rect, Face::Strong, ACCENT, DT_CENTER);
             }
-            MANAGE => plus(c, 22., 22., 8.),
+            MANAGE => pencil(c, 13., 13., ACCENT),
             CHANGE..STATUS => {
                 let i = id - CHANGE;
                 let present = self.view.settings.present[i];
@@ -408,7 +408,7 @@ impl Page {
                 }
             }
             EMPTY if w < 360. => c.text(
-                "Нажмите «+»,\nчтобы добавить действие",
+                "Нажмите на карандаш,\nчтобы добавить действие",
                 Area::new(0., 12., w, 40.),
                 Face::Small,
                 MUTED,
