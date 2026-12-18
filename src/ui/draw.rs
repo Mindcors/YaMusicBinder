@@ -15,7 +15,7 @@ pub const MUTED: Color = 0xcecece;
 pub const ACCENT: Color = 0xffdb4d;
 pub const WARNING: Color = 0xffc2b9;
 
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Area {
     pub x: f32,
     pub y: f32,

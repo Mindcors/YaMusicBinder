@@ -67,6 +67,14 @@ impl View {
         }
     }
 
+    pub fn checked(&self, id: usize) -> Option<bool> {
+        match id {
+            SWITCH..MODE => Some(self.settings.enabled[id - SWITCH]),
+            MODE..TRAY => Some(id == MODE + self.mode as usize),
+            _ => None,
+        }
+    }
+
     pub fn label(&self, id: usize) -> String {
         match id {
             MINIMIZE => "Свернуть",
@@ -278,6 +286,11 @@ impl Page {
         area
     }
 
+    pub fn action_caption(&self, id: usize) -> Area {
+        let button = self.areas[id];
+        Area::new(42., button.y, button.x - 42., button.height)
+    }
+
     pub fn background(&self, c: &Canvas<'_>, scroll: f32) {
         c.clear(BACKGROUND);
         for (panel, radius) in [(self.commands, 16.), (self.startup, 14.)] {
@@ -296,18 +309,18 @@ impl Page {
         for action in Action::ALL {
             let i = action as usize;
             let y = if self.view.managing {
-                let button = self.areas[CHANGE + i];
-                let top = button.y - scroll;
+                let caption = self.action_caption(CHANGE + i);
+                let top = caption.y - scroll;
                 let present = self.view.settings.present[i];
-                icon(c, action, 42., top + 10., present);
+                icon(c, action, caption.x, top + 10., present);
                 c.text(
                     action.label(),
-                    Area::new(78., top, button.x - 78., button.height),
+                    Area::new(caption.x + 36., top, caption.width - 36., caption.height),
                     Face::Body,
                     if present { TEXT } else { MUTED },
                     DT_LEFT,
                 );
-                button.y - 2.
+                caption.y - 2.
             } else {
                 self.areas[ROW + i].y
             };

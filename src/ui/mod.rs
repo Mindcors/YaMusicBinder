@@ -66,6 +66,10 @@ fn paint(hwnd: HWND, id: usize, target: HDC) {
         } else {
             target
         };
+        if target.is_null() && IsRectEmpty(&ps.rcPaint) != 0 {
+            EndPaint(hwnd, &ps);
+            return;
+        }
         let mut rect = RECT::default();
         GetClientRect(hwnd, &mut rect);
         PAGE.with_borrow(|slot| {
@@ -113,6 +117,11 @@ unsafe extern "system" fn control_proc(
             WM_PRINTCLIENT | WM_PRINT => {
                 paint(hwnd, id, w as HDC);
                 return 0;
+            }
+            WM_SETTEXT => {
+                let result = DefWindowProcW(hwnd, msg, w, l);
+                InvalidateRect(hwnd, null(), 0);
+                return result;
             }
             WM_ERASEBKGND => return 1,
             WM_SETCURSOR if id < STATUS => {
@@ -242,7 +251,7 @@ impl Window {
             Some(window_proc),
             w!("YaMusicBinder"),
             WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN,
-            WS_EX_APPWINDOW,
+            WS_EX_APPWINDOW | WS_EX_COMPOSITED,
         )?;
         let mut window = Self {
             hwnd,
@@ -419,39 +428,67 @@ impl Window {
             if page.areas[HOT.get()].height == 0. {
                 HOT.set(0);
             }
+            let mut bounds = RECT::default();
+            GetWindowRect(hwnd, &mut bounds);
+            let move_window = !self.minimized()
+                && (bounds.left, bounds.top, bounds.right, bounds.bottom)
+                    != (x, y, x + width, y + height);
             let old = PAGE.replace(Some(page));
-            PAGE.with_borrow(|slot| {
+            let layout_changed = PAGE.with_borrow(|slot| {
                 let page = slot.as_ref().unwrap();
-                for (id, &child) in self.controls.iter().enumerate().skip(1) {
-                    let label = page.view.label(id);
-                    if old.as_ref().is_none_or(|p| p.view.label(id) != label) {
-                        SetWindowTextW(child, wide(&label).as_ptr());
-                    }
-                    if (SWITCH..TRAY).contains(&id) {
-                        let on = if id < MODE {
-                            page.view.settings.enabled[id - SWITCH]
-                        } else {
-                            id == MODE + page.view.mode as usize
-                        };
-                        SendMessageW(child, BM_SETCHECK, on as usize, 0);
-                    }
-                }
+                let layout_changed = move_window
+                    || old
+                        .as_ref()
+                        .is_none_or(|p| p.scale != page.scale || p.areas != page.areas);
+                self.sync_controls(page, old.as_ref().map(|p| &p.view), scroll, layout_changed);
+                layout_changed
             });
-            SetScrollInfo(hwnd, SB_VERT, &info, 0);
-            if !self.minimized() {
-                SetWindowPos(
-                    hwnd,
-                    null_mut(),
-                    x,
-                    y,
-                    width,
-                    height,
-                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW,
-                );
+            if layout_changed {
+                SetScrollInfo(hwnd, SB_VERT, &info, 0);
+                if move_window {
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        x,
+                        y,
+                        width,
+                        height,
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW,
+                    );
+                }
+                self.place_children();
             }
-            self.place_children();
             if let Some(id) = restore_focus {
                 self.focus(id);
+            }
+        }
+    }
+
+    fn sync_controls(
+        &self,
+        page: &Page,
+        previous: Option<&View>,
+        scroll: i32,
+        layout_changed: bool,
+    ) {
+        for (id, &child) in self.controls.iter().enumerate().skip(1) {
+            let label = page.view.label(id);
+            if previous.is_none_or(|v| v.label(id) != label) {
+                unsafe { SetWindowTextW(child, wide(&label).as_ptr()) };
+                if !layout_changed && page.view.managing && (CHANGE..STATUS).contains(&id) {
+                    let mut rect = page.action_caption(id).pixels(page.scale);
+                    rect.top -= scroll;
+                    rect.bottom -= scroll;
+                    unsafe { InvalidateRect(self.hwnd, &rect, 0) };
+                }
+            }
+            if let Some(on) = page.view.checked(id)
+                && previous.and_then(|v| v.checked(id)) != Some(on)
+            {
+                unsafe { SendMessageW(child, BM_SETCHECK, on as usize, 0) };
+                if !layout_changed && id < MODE {
+                    unsafe { InvalidateRect(self.controls[ROW + id - SWITCH], null(), 0) };
+                }
             }
         }
     }
@@ -510,7 +547,7 @@ impl Window {
                 self.hwnd,
                 null(),
                 null_mut(),
-                RDW_ALLCHILDREN | RDW_INVALIDATE | RDW_FRAME,
+                RDW_ALLCHILDREN | RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW,
             );
         }
     }

@@ -3,6 +3,93 @@ use windows_sys::Win32::Graphics::GdiPlus as gp;
 use windows_sys::core::GUID;
 
 #[test]
+#[ignore = "Checks painting on an interactive Windows desktop"]
+fn repaint_keeps_dark_controls_and_updates_only_changed_rows() {
+    let mut view = View::default();
+    let window = Window::new(view.clone(), None).unwrap();
+    unsafe {
+        SetWindowPos(
+            window.hwnd,
+            HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let flush = || {
+            RedrawWindow(
+                window.hwnd,
+                null(),
+                null_mut(),
+                RDW_ALLCHILDREN | RDW_UPDATENOW,
+            );
+        };
+        let pending = || {
+            let mut dirty = RECT::default();
+            if GetUpdateRect(window.hwnd, &mut dirty, 0) != 0 {
+                let row_height = PAGE.with_borrow(|p| {
+                    let p = p.as_ref().unwrap();
+                    p.areas[..STATUS]
+                        .iter()
+                        .map(|a| (a.height * p.scale).ceil() as i32)
+                        .max()
+                        .unwrap()
+                });
+                assert!(dirty.bottom - dirty.top <= row_height);
+            }
+            (1..COUNT)
+                .filter(|&id| GetUpdateRect(window.controls[id], null_mut(), 0) != 0)
+                .collect::<Vec<_>>()
+        };
+        let sample = |id: usize| {
+            let hwnd = window.controls[id];
+            let dc = GetDC(hwnd);
+            let mut r = RECT::default();
+            GetClientRect(hwnd, &mut r);
+            let pixel = GetPixel(dc, r.right / 2, r.bottom / 6);
+            ReleaseDC(hwnd, dc);
+            assert_ne!(pixel, CLR_INVALID);
+            pixel
+        };
+        flush();
+        let background = sample(ROW);
+        assert_eq!(background, draw::PANEL);
+        for action in [Some(Action::Like), None] {
+            view.recording = action;
+            window.update(&view);
+            assert_eq!(sample(ROW), background);
+            let mut name = [0u16; 256];
+            let len = GetWindowTextW(window.controls[ROW], name.as_mut_ptr(), name.len() as i32);
+            assert_eq!(
+                String::from_utf16_lossy(&name[..len as usize]),
+                view.label(ROW)
+            );
+            assert_eq!(pending(), [ROW]);
+            flush();
+        }
+        view.settings.enabled[1] = false;
+        window.update(&view);
+        assert_eq!(pending(), [ROW + 1, SWITCH + 1]);
+        flush();
+        view.mode = Startup::Windows;
+        window.update(&view);
+        assert_eq!(pending(), [MODE, MODE + 1]);
+        flush();
+        view.managing = true;
+        window.update(&view);
+        flush();
+        let before = sample(CHANGE);
+        view.settings.present[0] = false;
+        window.update(&view);
+        assert_eq!(sample(CHANGE), before);
+        assert_eq!(pending(), [CHANGE]);
+        flush();
+        assert!(pending().is_empty());
+    }
+}
+
+#[test]
 #[ignore = "Checks process-wide resource counts in isolation"]
 fn repeat_open() {
     use windows_sys::Win32::System::Threading::{
