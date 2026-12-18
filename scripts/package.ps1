@@ -1,3 +1,5 @@
+param([string]$OutputDirectory = 'artifacts/release')
+
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $encoding = [Console]::OutputEncoding
@@ -35,11 +37,10 @@ try {
         "--remap-path-prefix=$($entry.Value.Replace('\', '/'))=/$($entry.Key)"
     }
     $array = ConvertTo-Json -Compress -InputObject $flags
-    $linkFlag = if ($triple.EndsWith('-gnu')) { '--no-insert-timestamp' } else { '/Brepro' }
     $config = [IO.Path]::GetTempFileName()
     try {
         [IO.File]::WriteAllLines($config, @("[target.$triple]", "rustflags = $array"), [Console]::OutputEncoding)
-        cargo --config $config rustc --release --locked --target $triple --bin YaMusicBinder -- -C "link-arg=$linkFlag"
+        cargo --config $config build --release --locked --target $triple --bin YaMusicBinder
         if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
     }
     finally {
@@ -62,17 +63,17 @@ try {
         }
     }
 
-    $output = Join-Path $root 'artifacts/release'
-    $null = New-Item -ItemType Directory -Force -Path $output
+    $output = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
     $name = "YaMusicBinder-$version-windows-x64.zip"
     $archive = Join-Path $output $name
     Add-Type -AssemblyName System.IO.Compression
+    $packedAt = [DateTimeOffset]::Now
     $buffer = [IO.MemoryStream]::new()
     $zip = [IO.Compression.ZipArchive]::new($buffer, [IO.Compression.ZipArchiveMode]::Create)
     try {
         foreach ($file in @($exe, "$root\LICENSE", "$root\THIRD-PARTY-NOTICES.txt")) {
             $entry = $zip.CreateEntry([IO.Path]::GetFileName($file))
-            $entry.LastWriteTime = [DateTimeOffset]::new(1980, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
+            $entry.LastWriteTime = $packedAt
             $stream = $entry.Open()
             try {
                 $content = [IO.File]::ReadAllBytes($file)
@@ -89,6 +90,9 @@ try {
     [IO.File]::WriteAllBytes($archive, $buffer.ToArray())
     $sha256 = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
     Set-Content -LiteralPath "$archive.sha256" -Value "$sha256  $name" -Encoding Ascii
+    foreach ($file in @($archive, "$archive.sha256")) {
+        [IO.File]::SetCreationTimeUtc($file, $packedAt.UtcDateTime)
+    }
     Write-Output $archive
     Write-Output "$archive.sha256"
 }
