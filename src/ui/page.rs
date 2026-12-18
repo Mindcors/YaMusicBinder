@@ -1,6 +1,7 @@
 use super::draw::*;
 use crate::hotkeys::{Action, ActionMap, Shortcut};
 use crate::settings::{Settings, Startup};
+use crate::update;
 use windows_sys::Win32::Graphics::Gdi::{DT_CENTER, DT_LEFT, DT_RIGHT, DT_WORDBREAK, HDC};
 
 pub const MINIMIZE: usize = 1;
@@ -9,16 +10,19 @@ pub const ROW: usize = 3;
 pub const SWITCH: usize = ROW + Action::ALL.len();
 pub const MODE: usize = SWITCH + Action::ALL.len();
 pub const TRAY: usize = MODE + Startup::ALL.len();
-pub const MANAGE: usize = TRAY + 1;
+pub const UPDATE: usize = TRAY + 1;
+pub const MANAGE: usize = UPDATE + 1;
 pub const CHANGE: usize = MANAGE + 1;
 pub const STATUS: usize = CHANGE + Action::ALL.len();
-const KEY_ERROR: usize = STATUS + 1;
+pub const VERSION: usize = STATUS + 1;
+const KEY_ERROR: usize = VERSION + 1;
 const START_ERROR: usize = KEY_ERROR + 1;
 const HEADING: usize = START_ERROR + 1;
 const START: usize = HEADING + 1;
 const EMPTY: usize = START + 1;
 pub const COUNT: usize = EMPTY + 1;
 pub const CONTENT_TOP: f32 = 124.;
+const STATUS_ICON_WIDTH: f32 = 28.;
 
 pub fn pinned(id: usize) -> bool {
     matches!(id, MINIMIZE | HIDE | HEADING | MANAGE)
@@ -30,6 +34,7 @@ pub struct View {
     pub recording: Option<Action>,
     pub managing: bool,
     pub connected: bool,
+    pub update_available: bool,
     pub mode: Startup,
     pub key_error: String,
     pub start_error: String,
@@ -44,7 +49,11 @@ impl View {
             for action in self.settings.actions() {
                 order.extend([ROW + action as usize, SWITCH + action as usize]);
             }
-            order.extend([MODE + self.mode as usize, TRAY]);
+            order.push(MODE + self.mode as usize);
+            if self.update_available {
+                order.push(UPDATE);
+            }
+            order.push(TRAY);
         }
         order
     }
@@ -113,6 +122,8 @@ impl View {
             }
             MODE..TRAY => Startup::ALL[id - MODE].label(),
             TRAY => "В трей",
+            UPDATE => "Обновить",
+            VERSION => return format!("Версия {}", update::VERSION),
             STATUS => self.status(),
             KEY_ERROR => &self.key_error,
             START_ERROR => &self.start_error,
@@ -258,12 +269,32 @@ impl Page {
         }
         y += startup.height;
         areas[START_ERROR] = error(&mut y, &view.start_error);
-        y += 28.;
-        let status_width = inner - 121.;
-        let h = fonts.height(dc, view.status(), status_width - 32.).max(44.);
-        areas[STATUS] = Area::new(24., y, status_width, h);
-        areas[TRAY] = Area::new(width - 133., y + (h - 44.) / 2., 109., 44.);
-        let height = y + h + 24.;
+        let left = if view.update_available {
+            UPDATE
+        } else {
+            VERSION
+        };
+        let left_width = 96.;
+        let tray_width = 109.;
+        let middle = inner - left_width - tray_width;
+        let inline = middle >= 244.;
+        let status_width = (fonts.width(dc, Face::Small, view.status()) + STATUS_ICON_WIDTH + 2.)
+            .min(if inline { middle - 16. } else { inner });
+        let h = fonts
+            .height(dc, view.status(), status_width - STATUS_ICON_WIDTH)
+            .max(24.);
+        if inline {
+            y += 28.;
+            let x = 24. + left_width + (middle - status_width) / 2.;
+            areas[STATUS] = Area::new(x, y + (44. - h) / 2., status_width, h);
+        } else {
+            y += 16.;
+            areas[STATUS] = Area::new((width - status_width) / 2., y, status_width, h);
+            y += h + 16.;
+        }
+        areas[left] = Area::new(24., y, left_width, 44.);
+        areas[TRAY] = Area::new(width - 24. - tray_width, y, tray_width, 44.);
+        let height = y + 44. + 24.;
         Self {
             view,
             fonts,
@@ -470,6 +501,18 @@ impl Page {
                     align,
                 );
             }
+            VERSION => c.text(&self.view.label(id), rect, Face::Small, MUTED, DT_LEFT),
+            UPDATE => {
+                let color = if pressed {
+                    0x43b979
+                } else if hot {
+                    0x83efac
+                } else {
+                    0x5cdb91
+                };
+                c.rect(rect, 12., color);
+                c.text("Обновить", rect, Face::Strong, BACKGROUND, DT_CENTER);
+            }
             TRAY => {
                 c.rect(
                     rect,
@@ -520,14 +563,13 @@ impl Page {
                         2.6,
                     );
                 }
-                let wrap = w < 283.;
-                let bounds = Area::new(32., if wrap { 3. } else { 0. }, w - 32., h);
+                let bounds = Area::new(STATUS_ICON_WIDTH, 0., w - STATUS_ICON_WIDTH, h);
                 c.text(
                     self.view.status(),
                     bounds,
                     Face::Small,
                     MUTED,
-                    if wrap { DT_WORDBREAK } else { DT_LEFT },
+                    if h > 24. { DT_WORDBREAK } else { DT_LEFT },
                 );
             }
             KEY_ERROR | START_ERROR => c.text(
@@ -540,7 +582,7 @@ impl Page {
             _ => {}
         }
         if focused {
-            let primary = id == TRAY;
+            let primary = matches!(id, TRAY | UPDATE);
             c.outline(
                 rect.inset(if primary { 3. } else { 2. }),
                 10.,

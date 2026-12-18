@@ -2,11 +2,7 @@ use super::*;
 use windows_sys::Win32::Graphics::GdiPlus as gp;
 use windows_sys::core::GUID;
 
-#[test]
-#[ignore = "Checks painting on an interactive Windows desktop"]
-fn repaint_keeps_dark_controls_and_updates_only_changed_rows() {
-    let mut view = View::default();
-    let window = Window::new(view.clone(), None).unwrap();
+fn show_in_background(window: &Window) {
     unsafe {
         SetWindowPos(
             window.hwnd,
@@ -17,6 +13,84 @@ fn repaint_keeps_dark_controls_and_updates_only_changed_rows() {
             0,
             SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
         );
+    }
+}
+
+#[test]
+#[ignore = "Checks taskbar restore on an interactive Windows desktop"]
+fn rapid_restore_repaints_background_and_shortcuts() {
+    let mut view = View::default();
+    let window = Window::new(view.clone(), None).unwrap();
+    show_in_background(&window);
+    unsafe {
+        let scale = GetDpiForWindow(window.hwnd) as f32 / 96.;
+        let drain = |view: &View| {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if window.event(&msg, view).is_none() {
+                    DispatchMessageW(&msg);
+                }
+            }
+        };
+        let sample = || {
+            [0, ROW, ROW + 1, ROW + 2, ROW + 3, SWITCH, MODE, TRAY].map(|id| {
+                let hwnd = if id == 0 {
+                    window.hwnd
+                } else {
+                    window.controls[id]
+                };
+                let dc = GetDC(hwnd);
+                let mut rect = RECT::default();
+                GetClientRect(hwnd, &mut rect);
+                let (x, y) = match id {
+                    0 => (rect.right / 2, 14),
+                    ROW..SWITCH => (rect.right - (62. * scale) as i32, (20. * scale) as i32),
+                    _ => (rect.right / 2, rect.bottom / 6),
+                };
+                let pixel = GetPixel(dc, x, y);
+                ReleaseDC(hwnd, dc);
+                pixel
+            })
+        };
+        let height = || {
+            let mut rect = RECT::default();
+            GetClientRect(window.hwnd, &mut rect);
+            rect.bottom
+        };
+        drain(&view);
+        let expected = sample();
+        let initial_height = height();
+        assert_eq!(expected[0], draw::BACKGROUND);
+        assert_eq!(expected[1..5], [draw::CAP; 4]);
+        for i in 0..20 {
+            ShowWindow(window.hwnd, SW_SHOWMINNOACTIVE);
+            assert!(window.minimized());
+            if i % 2 == 0 {
+                drain(&view);
+            }
+            ShowWindow(window.hwnd, SW_SHOWNOACTIVATE);
+            assert!(!window.minimized());
+            assert_eq!(sample(), expected, "restore {i}");
+        }
+        view.managing = true;
+        window.update(&view);
+        ShowWindow(window.hwnd, SW_SHOWMINNOACTIVE);
+        view.managing = false;
+        window.update(&view);
+        ShowWindow(window.hwnd, SW_SHOWNOACTIVATE);
+        drain(&view);
+        assert_eq!(height(), initial_height);
+        assert_eq!(sample(), expected);
+    }
+}
+
+#[test]
+#[ignore = "Checks painting on an interactive Windows desktop"]
+fn repaint_keeps_dark_controls_and_updates_only_changed_rows() {
+    let mut view = View::default();
+    let window = Window::new(view.clone(), None).unwrap();
+    show_in_background(&window);
+    unsafe {
         let flush = || {
             RedrawWindow(
                 window.hwnd,
@@ -157,6 +231,72 @@ fn click(window: &Window, view: &View, id: usize) -> Event {
         );
         window.event(&msg, view).unwrap()
     }
+}
+
+#[test]
+fn update_replaces_the_version_and_is_keyboard_accessible() {
+    let mut view = View::default();
+    let window = Window::new(view.clone(), None).unwrap();
+    let area = |id| PAGE.with_borrow(|slot| slot.as_ref().unwrap().areas[id]);
+    let version = area(VERSION);
+    assert!(window.visible(VERSION));
+    assert_eq!(
+        view.label(VERSION),
+        concat!("Версия ", env!("CARGO_PKG_VERSION"))
+    );
+    assert!(!window.visible(UPDATE));
+    assert!(!view.tab_order().contains(&UPDATE));
+    assert!(matches!(window.click(UPDATE, &view), Event::Handled));
+
+    view.update_available = true;
+    window.update(&view);
+    assert!(!window.visible(VERSION));
+    assert_eq!(area(UPDATE), version);
+    assert_eq!(view.label(UPDATE), "Обновить");
+    assert!(view.tab_order().ends_with(&[MODE, UPDATE, TRAY]));
+    assert!(matches!(click(&window, &view, UPDATE), Event::Update));
+    let enter = MSG {
+        hwnd: window.controls[UPDATE],
+        message: WM_KEYDOWN,
+        wParam: VK_RETURN as usize,
+        ..Default::default()
+    };
+    assert!(matches!(window.event(&enter, &view), Some(Event::Update)));
+
+    view.managing = true;
+    window.update(&view);
+    assert!(!window.visible(UPDATE));
+    assert!(!window.visible(VERSION));
+    assert!(!view.tab_order().contains(&UPDATE));
+}
+
+#[test]
+fn footer_keeps_its_position_when_the_player_status_changes() {
+    let screen = unsafe { GetDC(null_mut()) };
+    for scale in [1., 1.25, 1.5, 1.75, 2.] {
+        for width in [320., 504.] {
+            let mut view = View {
+                update_available: true,
+                ..View::default()
+            };
+            let footer = |view| {
+                let page = Page::new(screen, scale, width, view);
+                let [update, status, tray] = [UPDATE, STATUS, TRAY].map(|id| page.areas[id]);
+                assert!(update.x + update.width < tray.x);
+                assert!(
+                    status.y + status.height <= update.y
+                        || (update.x + update.width < status.x && status.x + status.width < tray.x)
+                );
+                (update, tray, page.height)
+            };
+            let initial = footer(view.clone());
+            view.connected = true;
+            assert_eq!(footer(view.clone()), initial);
+            view.settings.enabled.fill(false);
+            assert_eq!(footer(view), initial);
+        }
+    }
+    unsafe { ReleaseDC(null_mut(), screen) };
 }
 
 #[test]
@@ -476,6 +616,14 @@ fn render() {
     };
     snapshot("main", standard.clone(), 1., 504.);
     snapshot("main-2x", standard.clone(), 2., 504.);
+    let mut update = standard.clone();
+    update.update_available = true;
+    snapshot("update", update.clone(), 1., 504.);
+    snapshot("update-2x", update.clone(), 2., 504.);
+    update.connected = false;
+    snapshot("update-narrow", update.clone(), 1., 320.);
+    update.settings.enabled.fill(false);
+    snapshot("update-disabled", update, 1.75, 504.);
     let mut actions = standard;
     actions.managing = true;
     snapshot("actions", actions.clone(), 1., 504.);

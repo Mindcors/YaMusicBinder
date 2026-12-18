@@ -10,3 +10,4 @@ fn main() {
 mod app;
 mod platform;
 mod ui;
+mod update;

@@ -39,6 +39,20 @@ pub fn alert(message: &str) {
     }
 }
 
+pub fn open_url(url: &str) -> bool {
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            w!("open"),
+            wide(url).as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    result as isize > 32
+}
+
 pub fn instance(silent: bool) -> Result<Option<OwnedHandle>, String> {
     unsafe {
         let handle = CreateEventW(null(), 0, 0, w!("Local\\YaMusicBinder.Open"));

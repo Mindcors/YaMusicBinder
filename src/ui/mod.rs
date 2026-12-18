@@ -26,10 +26,12 @@ const BLUR: u32 = WM_APP + 11;
 const CONTEXT: u32 = WM_APP + 12;
 const RESCALE: u32 = WM_APP + 13;
 const SCROLL: u32 = WM_APP + 14;
+const RESTORED: u32 = WM_APP + 15;
 
 pub enum Event {
     Handled,
     Hide,
+    Update,
     Manage,
     Add(Action),
     Remove(Action),
@@ -44,6 +46,18 @@ thread_local! {
     static PAGE:RefCell<Option<Page>> = const { RefCell::new(None) };
     static HOT:Cell<usize> = const { Cell::new(0) };
     static KEYBOARD:Cell<bool> = const { Cell::new(false) };
+    static MINIMIZED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn redraw(hwnd: HWND) {
+    unsafe {
+        RedrawWindow(
+            hwnd,
+            null(),
+            null_mut(),
+            RDW_ALLCHILDREN | RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW,
+        );
+    }
 }
 
 fn scroll_info(hwnd: HWND) -> SCROLLINFO {
@@ -180,6 +194,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 0
             }
             WM_ERASEBKGND => 1,
+            WM_SIZE if w == SIZE_MINIMIZED as usize => {
+                MINIMIZED.set(true);
+                0
+            }
+            WM_SIZE if w == SIZE_RESTORED as usize && MINIMIZED.replace(false) => {
+                redraw(hwnd);
+                PostMessageW(hwnd, RESTORED, 0, 0);
+                0
+            }
             WM_NCHITTEST => {
                 let hit = DefWindowProcW(hwnd, msg, w, l);
                 if hit != HTCLIENT as isize {
@@ -542,14 +565,7 @@ impl Window {
                 }
             }
         });
-        unsafe {
-            RedrawWindow(
-                self.hwnd,
-                null(),
-                null_mut(),
-                RDW_ALLCHILDREN | RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW,
-            );
-        }
+        redraw(self.hwnd);
     }
 
     pub fn update(&self, view: &View) {
@@ -631,6 +647,7 @@ impl Window {
                 Event::Cancel
             }
             HIDE | TRAY => Event::Hide,
+            UPDATE => Event::Update,
             MANAGE => Event::Manage,
             CHANGE..STATUS => {
                 let action = Action::ALL[id - CHANGE];
@@ -695,6 +712,12 @@ impl Window {
         let event = match msg.message {
             CLICK => self.click(w, view),
             BLUR => Event::Cancel,
+            RESTORED => {
+                if !self.minimized() {
+                    self.arrange(view.clone(), Some(self.position()));
+                }
+                Event::Handled
+            }
             CONTEXT => self.special(w, l),
             RESCALE => {
                 self.arrange(
@@ -774,5 +797,6 @@ impl Drop for Window {
         PAGE.replace(None);
         HOT.set(0);
         KEYBOARD.set(false);
+        MINIMIZED.set(false);
     }
 }

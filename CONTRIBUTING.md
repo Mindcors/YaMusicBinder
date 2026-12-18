@@ -40,6 +40,7 @@ cargo test --locked --release
 | --- | --- |
 | `cargo test --locked --release --bin YaMusicBinder render -- --ignored` | Создаёт PNG разных состояний окна со стандартными настройками в `artifacts`. |
 | `cargo test --locked --release --bin YaMusicBinder repaint_keeps -- --ignored` | Проверяет цвет строки в момент смены подписи и границы перерисовки при записи сочетания, переключении и удалении действия. |
+| `cargo test --locked --release --bin YaMusicBinder rapid_restore -- --ignored` | Проверяет фон и клавиши сразу после 20 быстрых восстановлений окна, а также его размер после изменения содержимого в свёрнутом состоянии. |
 | `cargo test --locked --release --bin YaMusicBinder repeat_open -- --ignored --nocapture` | Сравнивает системные ресурсы до и после 100 циклов создания окна. |
 | `cargo test --locked --release --test native -- --ignored --nocapture` | Читает имена, роли и доступность элементов через UI Automation. Откройте настройки YaMusicBinder перед тестом. |
 | `cargo test --locked --release --lib probe -- --ignored --nocapture` | В запущенной Яндекс Музыке проверяет наличие четырёх исходных кнопок, выводит доступные команды и диапазоны ползунков. Воспроизведение и громкость остаются без изменений. |
@@ -51,6 +52,8 @@ $env:YMB_ELECTRON = 'C:\Tools\electron\electron.exe'
 cargo test --locked --release --test background hidden_controls -- --ignored --nocapture
 cargo test --locked --release --bin YaMusicBinder rapid_adjustments -- --ignored --nocapture
 ```
+
+Для проверки доступа к GitHub Releases выполните `cargo test --locked --release --bin YaMusicBinder latest_release_on_github -- --ignored`. Тест получает тег последнего стабильного релиза и проверяет формат версии.
 
 ## Подготовка архива
 

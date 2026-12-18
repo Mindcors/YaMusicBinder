@@ -3,6 +3,7 @@ use crate::platform::{self, Tray, TrayCommand};
 use crate::player::{self, Player};
 use crate::settings::{Settings, Startup};
 use crate::ui::{Event, View, Window};
+use crate::update;
 use std::collections::VecDeque;
 use std::env;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
@@ -130,8 +131,13 @@ impl App {
     }
 
     fn pump(&mut self, event: OwnedHandle) -> Result<(), String> {
+        let mut updates = update::Check::new();
         loop {
-            let mut handles = [event.as_raw_handle(), null_mut(), null_mut()];
+            if updates.poll() {
+                self.view.update_available = true;
+                self.update();
+            }
+            let mut handles = [event.as_raw_handle(), null_mut(), null_mut(), null_mut()];
             let mut count = 1;
             let mut deadline = None;
             if let Some(player) = &self.player {
@@ -146,6 +152,12 @@ impl App {
                 if !job.cancelled.load(Ordering::Acquire) {
                     deadline = Some(deadline.map_or(job.deadline, |d| d.min(job.deadline)));
                 }
+            }
+            if let Some(worker) = &updates.worker {
+                handles[count] = worker.as_raw_handle();
+                count += 1;
+            } else if let Some(retry) = updates.retry_at() {
+                deadline = Some(deadline.map_or(retry, |d| d.min(retry)));
             }
             let timeout = deadline.map_or(INFINITE, |d| {
                 d.saturating_duration_since(Instant::now()).as_millis() as u32 + 1
@@ -417,6 +429,15 @@ impl App {
                 self.cancel();
             }
             Event::Cancel => self.cancel(),
+            Event::Update => {
+                self.cancel();
+                if !platform::open_url(update::LATEST_RELEASE_URL) {
+                    platform::alert(&format!(
+                        "Не удалось открыть страницу обновления в браузере.\n\n{}",
+                        update::LATEST_RELEASE_URL
+                    ));
+                }
+            }
             Event::Manage => {
                 self.view.managing = !self.view.managing;
                 if self.view.recording.take().is_some() {

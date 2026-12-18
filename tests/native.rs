@@ -22,7 +22,8 @@ fn native_roles() {
         let switches = 3 + count;
         let modes = switches + count;
         let tray = modes + Startup::ALL.len() as i32;
-        let actions = tray + 2;
+        let update = tray + 1;
+        let actions = update + 2;
         let managing = IsWindowVisible(GetDlgItem(root, actions)) != 0;
         for id in 1..actions + count {
             let control = GetDlgItem(root, id);
@@ -30,9 +31,9 @@ fn native_roles() {
             let visible = IsWindowVisible(control) != 0;
             if id >= actions {
                 assert_eq!(visible, managing);
-            } else if (3..=tray).contains(&id) && managing {
+            } else if (3..=update).contains(&id) && managing {
                 assert!(!visible);
-            } else if !(3..modes).contains(&id) {
+            } else if id != update && !(3..modes).contains(&id) {
                 assert!(visible);
             }
             if !visible {
