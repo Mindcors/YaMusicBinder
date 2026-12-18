@@ -1,5 +1,5 @@
 use super::draw::*;
-use crate::hotkeys::{Action, Shortcut};
+use crate::hotkeys::{Action, ActionMap, Shortcut};
 use crate::settings::{Settings, Startup};
 use windows_sys::Win32::Graphics::Gdi::{DT_CENTER, DT_LEFT, DT_RIGHT, DT_WORDBREAK, HDC};
 
@@ -9,17 +9,22 @@ pub const ROW: usize = 3;
 pub const SWITCH: usize = ROW + Action::ALL.len();
 pub const MODE: usize = SWITCH + Action::ALL.len();
 pub const TRAY: usize = MODE + Startup::ALL.len();
-const STATUS: usize = TRAY + 1;
+pub const MANAGE: usize = TRAY + 1;
+pub const CHANGE: usize = MANAGE + 1;
+pub const STATUS: usize = CHANGE + Action::ALL.len();
 const KEY_ERROR: usize = STATUS + 1;
 const START_ERROR: usize = KEY_ERROR + 1;
 const HEADING: usize = START_ERROR + 1;
 const START: usize = HEADING + 1;
-pub const COUNT: usize = START + 1;
+const EMPTY: usize = START + 1;
+pub const COUNT: usize = EMPTY + 1;
+pub const CONTENT_TOP: f32 = 124.;
 
 #[derive(Clone, Default, PartialEq)]
 pub struct View {
     pub settings: Settings,
     pub recording: Option<Action>,
+    pub managing: bool,
     pub connected: bool,
     pub mode: Startup,
     pub key_error: String,
@@ -27,6 +32,27 @@ pub struct View {
 }
 
 impl View {
+    pub fn tab_order(&self) -> Vec<usize> {
+        let mut order = vec![MINIMIZE, HIDE, MANAGE];
+        if self.managing {
+            order.extend(CHANGE..STATUS);
+        } else {
+            for action in self.settings.actions() {
+                order.extend([ROW + action as usize, SWITCH + action as usize]);
+            }
+        }
+        order.extend([MODE + self.mode as usize, TRAY]);
+        order
+    }
+
+    fn change_label(&self, index: usize) -> &'static str {
+        if self.settings.present[index] {
+            "Удалить"
+        } else {
+            "Добавить"
+        }
+    }
+
     fn status(&self) -> &'static str {
         if !self.settings.any_enabled() {
             "Горячие клавиши выключены"
@@ -41,7 +67,19 @@ impl View {
         match id {
             MINIMIZE => "Свернуть",
             HIDE => "Скрыть в трей",
+            HEADING if self.managing => "Действия",
             HEADING => "Горячие клавиши",
+            MANAGE if self.managing => "Готово",
+            MANAGE => "Изменить список действий",
+            CHANGE..STATUS => {
+                let i = id - CHANGE;
+                return format!(
+                    "{} действие «{}»",
+                    self.change_label(i),
+                    Action::ALL[i].label()
+                );
+            }
+            EMPTY => "Нажмите «+», чтобы добавить действие",
             SWITCH..MODE => {
                 let action = Action::ALL[id - SWITCH];
                 return format!("Горячие клавиши для команды «{}»", action.label());
@@ -119,7 +157,7 @@ pub struct Page {
     pub width: f32,
     pub height: f32,
     pub areas: [Area; COUNT],
-    rows: [Row; 4],
+    rows: ActionMap<Option<Row>>,
     commands: Area,
     startup: Area,
 }
@@ -130,27 +168,39 @@ impl Page {
         let mut areas = [Area::default(); COUNT];
         areas[MINIMIZE] = Area::new(width - 92., 4., 44., 44.);
         areas[HIDE] = Area::new(width - 48., 4., 44., 44.);
-        areas[HEADING] = Area::new(24., 64., width - 48., 44.);
         let inner = width - 48.;
-        let row_width = inner - 8. - 64.;
+        let manage_width = if view.managing { 88. } else { 44. };
+        areas[HEADING] = Area::new(24., 64., inner - manage_width - 8., 44.);
+        areas[MANAGE] = Area::new(width - 24. - manage_width, 64., manage_width, 44.);
+        let mut y = CONTENT_TOP + 4.;
         let rows = Action::ALL.map(|action| {
-            Row::new(
-                dc,
-                &fonts,
-                row_width,
-                action,
-                view.settings.keys[action as usize],
-            )
-        });
-        let mut y = 128.;
-        for (i, row) in rows.iter().enumerate() {
+            let i = action as usize;
+            if view.managing {
+                let w = if width < 404. { 44. } else { 118. };
+                areas[CHANGE + i] = Area::new(width - 34. - w, y + 10., w, 44.);
+                y += 65.;
+                return None;
+            }
+            let present = view.settings.present[i];
+            if !present && view.recording != Some(action) {
+                return None;
+            }
+            let row_width = inner - 8. - if present { 64. } else { 0. };
+            let row = Row::new(dc, &fonts, row_width, action, view.settings.keys[i]);
             areas[ROW + i] = Area::new(28., y, row_width, row.height);
-            let top = if row.stacked { 2. } else { 10. };
-            areas[SWITCH + i] = Area::new(28. + row_width, y + top, 64., 44.);
+            if present {
+                let top = if row.stacked { 2. } else { 10. };
+                areas[SWITCH + i] = Area::new(28. + row_width, y + top, 64., 44.);
+            }
             y += row.height + 1.;
+            Some(row)
+        });
+        if !view.managing && rows.iter().all(Option::is_none) {
+            areas[EMPTY] = Area::new(28., y, inner - 8., 64.);
+            y += 65.;
         }
         y += 3.;
-        let commands = Area::new(24., 124., inner, y - 124.);
+        let commands = Area::new(24., CONTENT_TOP, inner, y - CONTENT_TOP);
         let error = |y: &mut f32, message: &str| {
             if message.is_empty() {
                 return Area::default();
@@ -196,6 +246,45 @@ impl Page {
 
     pub fn background(&self, c: &Canvas<'_>, scroll: f32) {
         c.clear(BACKGROUND);
+        for (panel, radius) in [(self.commands, 16.), (self.startup, 14.)] {
+            if panel.height == 0. {
+                continue;
+            }
+            c.rect(
+                Area {
+                    y: panel.y - scroll,
+                    ..panel
+                },
+                radius,
+                PANEL,
+            );
+        }
+        for action in Action::ALL {
+            let i = action as usize;
+            let y = if self.view.managing {
+                let button = self.areas[CHANGE + i];
+                let top = button.y - scroll;
+                let present = self.view.settings.present[i];
+                icon(c, action, 42., top + 10., present);
+                c.text(
+                    action.label(),
+                    Area::new(78., top, button.x - 78., button.height),
+                    Face::Body,
+                    if present { TEXT } else { MUTED },
+                    DT_LEFT,
+                );
+                button.y - 10.
+            } else {
+                self.areas[ROW + i].y
+            };
+            if y > self.commands.y + 4. {
+                c.rect(
+                    Area::new(44., y - scroll - 1., self.width - 88., 1.),
+                    0.,
+                    CAP,
+                );
+            }
+        }
         let y = 14. - scroll;
         c.circle(24., y, 24., ACCENT);
         for (i, (a, b)) in [(12., 15.), (8., 17.), (5., 19.), (7., 16.), (10., 13.)]
@@ -216,23 +305,6 @@ impl Page {
             TEXT,
             DT_LEFT,
         );
-        for (panel, radius) in [(self.commands, 16.), (self.startup, 14.)] {
-            c.rect(
-                Area {
-                    y: panel.y - scroll,
-                    ..panel
-                },
-                radius,
-                PANEL,
-            );
-        }
-        for area in &self.areas[ROW + 1..SWITCH] {
-            c.rect(
-                Area::new(44., area.y - scroll - 1., self.width - 88., 1.),
-                0.,
-                CAP,
-            );
-        }
     }
 
     pub fn control(&self, c: &Canvas<'_>, id: usize, hot: bool, pressed: bool, focused: bool) {
@@ -240,12 +312,12 @@ impl Page {
         let (w, h) = (area.width, area.height);
         let rect = Area::new(0., 0., w, h);
         c.clear(BACKGROUND);
-        if (ROW..TRAY).contains(&id) {
-            let panel = if id < MODE {
-                self.commands
-            } else {
-                self.startup
-            };
+        let panel = match id {
+            ROW..MODE | CHANGE..STATUS | EMPTY => Some((self.commands, 16.)),
+            MODE..TRAY => Some((self.startup, 14.)),
+            _ => None,
+        };
+        if let Some((panel, radius)) = panel {
             c.rect(
                 Area::new(
                     panel.x - area.x,
@@ -253,11 +325,14 @@ impl Page {
                     panel.width,
                     panel.height,
                 ),
-                if id < MODE { 16. } else { 14. },
+                radius,
                 PANEL,
             );
         }
-        if hot && id <= TRAY && !(SWITCH..MODE).contains(&id) {
+        if id == MANAGE {
+            c.rect(rect, 11., PANEL);
+        }
+        if hot && id < STATUS && !(SWITCH..MODE).contains(&id) {
             c.rect(rect, 11., if pressed { CAP } else { HOVER });
         }
         match id {
@@ -266,6 +341,41 @@ impl Page {
                 c.line([(16.5, 16.5), (27.5, 27.5)], MUTED, 1.6);
                 c.line([(27.5, 16.5), (16.5, 27.5)], MUTED, 1.6);
             }
+            MANAGE if self.view.managing => {
+                c.text("Готово", rect, Face::Strong, ACCENT, DT_CENTER);
+            }
+            MANAGE => plus(c, 22., 22., 8.),
+            CHANGE..STATUS => {
+                let i = id - CHANGE;
+                let present = self.view.settings.present[i];
+                let color = match (present, hot || focused) {
+                    (true, true) => WARNING,
+                    (true, false) => MUTED,
+                    (false, _) => ACCENT,
+                };
+                if present {
+                    trash(c, color);
+                } else {
+                    plus(c, 22., 22., 7.);
+                }
+                if w > 44. {
+                    c.text(
+                        self.view.change_label(i),
+                        Area::new(39., 0., w - 39., h),
+                        Face::Strong,
+                        color,
+                        DT_LEFT,
+                    );
+                }
+            }
+            EMPTY if w < 360. => c.text(
+                "Нажмите «+»,\nчтобы добавить действие",
+                Area::new(0., 12., w, 40.),
+                Face::Small,
+                MUTED,
+                DT_CENTER | DT_WORDBREAK,
+            ),
+            EMPTY => c.text(&self.view.label(id), rect, Face::Small, MUTED, DT_CENTER),
             SWITCH..MODE => {
                 let on = self.view.settings.enabled[id - SWITCH];
                 let color = match (on, hot) {
@@ -336,7 +446,7 @@ impl Page {
                 );
             }
             HEADING => c.text(
-                "Горячие клавиши",
+                &self.view.label(id),
                 rect,
                 if self.width < 394. {
                     Face::Section
@@ -390,7 +500,9 @@ impl Page {
 
     fn shortcut(&self, c: &Canvas<'_>, index: usize, w: f32, h: f32) {
         let action = Action::ALL[index];
-        let row = &self.rows[index];
+        let Some(row) = &self.rows[index] else {
+            return;
+        };
         let enabled = self.view.settings.enabled[index];
         let color = if enabled { TEXT } else { 0xababab };
         let top = if row.stacked { 12. } else { (h - 24.) / 2. };
@@ -437,21 +549,39 @@ impl Page {
         }
         let x = w - 32.;
         let y = if row.stacked { h - 38. } else { top + 3. };
-        c.line(
-            [
-                (x + 2., y + 12.),
-                (x + 12., y + 2.),
-                (x + 14., y + 1.),
-                (x + 17., y + 4.),
-                (x + 16., y + 6.),
-                (x + 6., y + 16.),
-                (x + 1., y + 17.),
-                (x + 2., y + 12.),
-            ],
-            MUTED,
-            1.6,
-        );
-        c.line([(x + 10.5, y + 3.5), (x + 14.5, y + 7.5)], MUTED, 1.6);
+        pencil(c, x, y, MUTED);
+    }
+}
+
+fn pencil(c: &Canvas<'_>, x: f32, y: f32, color: Color) {
+    c.line(
+        [
+            (x + 2., y + 12.),
+            (x + 12., y + 2.),
+            (x + 14., y + 1.),
+            (x + 17., y + 4.),
+            (x + 16., y + 6.),
+            (x + 6., y + 16.),
+            (x + 1., y + 17.),
+            (x + 2., y + 12.),
+        ],
+        color,
+        1.6,
+    );
+    c.line([(x + 10.5, y + 3.5), (x + 14.5, y + 7.5)], color, 1.6);
+}
+
+fn plus(c: &Canvas<'_>, x: f32, y: f32, radius: f32) {
+    c.line([(x - radius, y), (x + radius, y)], ACCENT, 2.);
+    c.line([(x, y - radius), (x, y + radius)], ACCENT, 2.);
+}
+
+fn trash(c: &Canvas<'_>, color: Color) {
+    c.line([(14., 17.), (30., 17.)], color, 1.6);
+    c.line([(19., 17.), (20., 14.), (24., 14.), (25., 17.)], color, 1.6);
+    c.line([(16., 17.), (17., 30.), (27., 30.), (28., 17.)], color, 1.6);
+    for x in [20., 24.] {
+        c.line([(x, 21.), (x, 26.)], color, 1.4);
     }
 }
 

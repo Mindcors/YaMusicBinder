@@ -214,12 +214,14 @@ impl Tray {
         let mut menu = Menu::new();
         menu.add(1, "Открыть YaMusicBinder", false);
         menu.separator();
-        for action in Action::ALL {
+        for action in settings.actions() {
             let i = action as usize;
             let label = format!("{}\t{}", action.label(), settings.keys[i]);
             menu.add(3 + i, &label, settings.enabled[i]);
         }
-        menu.separator();
+        if settings.present.contains(&true) {
+            menu.separator();
+        }
         menu.add(2, "Выход", false);
         match menu.show(self.hwnd, None) {
             0 => None,

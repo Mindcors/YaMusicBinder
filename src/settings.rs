@@ -1,5 +1,6 @@
-use crate::hotkeys::{Action, Shortcut};
+use crate::hotkeys::{Action, ActionMap, Shortcut};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
@@ -11,8 +12,9 @@ use windows_sys::core::w;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Settings {
-    pub enabled: [bool; 4],
-    pub keys: [Shortcut; 4],
+    pub present: ActionMap<bool>,
+    pub enabled: ActionMap<bool>,
+    pub keys: ActionMap<Shortcut>,
 }
 
 const DEFAULT_FLAGS: u32 = MOD_CONTROL | MOD_ALT;
@@ -20,8 +22,9 @@ const DEFAULT_FLAGS: u32 = MOD_CONTROL | MOD_ALT;
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            enabled: [true; 4],
-            keys: [VK_F, VK_D, VK_LEFT, VK_RIGHT].map(|key| Shortcut::new(DEFAULT_FLAGS, key)),
+            present: [true; Action::ALL.len()],
+            enabled: [true; Action::ALL.len()],
+            keys: Action::ALL.map(|action| Shortcut::new(DEFAULT_FLAGS, action.default_key())),
         }
     }
 }
@@ -32,31 +35,22 @@ struct StoredShortcut {
     modifiers: String,
     key: String,
     enabled: Option<bool>,
+    present: Option<bool>,
 }
 
 impl StoredShortcut {
-    fn new(key: Shortcut, enabled: bool) -> Self {
+    fn new(key: Shortcut, enabled: bool, present: bool) -> Self {
         Self {
             modifiers: key.modifier_names(),
             key: key.key_name(false),
             enabled: Some(enabled),
+            present: Some(present),
         }
     }
 
-    fn decode(self) -> io::Result<Shortcut> {
+    fn decode(&self) -> io::Result<Shortcut> {
         Shortcut::parse(&self.modifiers, &self.key).ok_or(io::ErrorKind::InvalidData.into())
     }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct Profile {
-    like: StoredShortcut,
-    dislike: StoredShortcut,
-    #[serde(rename = "Enabled", skip_serializing)]
-    legacy_enabled: Option<bool>,
-    previous: Option<StoredShortcut>,
-    next: Option<StoredShortcut>,
 }
 
 impl Settings {
@@ -72,72 +66,96 @@ impl Settings {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             result => result?,
         };
-        let data: Profile =
+        let mut data: serde_json::Map<String, serde_json::Value> =
             serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))?;
-        let mut enabled = [data.legacy_enabled.unwrap_or(true); 4];
-        let mut keys = Self::default().keys;
-        let stored = [
-            Some(data.like),
-            Some(data.dislike),
-            data.previous,
-            data.next,
-        ];
-        for (i, stored) in stored.into_iter().enumerate() {
-            if let Some(value) = stored {
-                enabled[i] = value.enabled.unwrap_or(enabled[i]);
-                keys[i] = value.decode()?;
-            } else {
-                let key = keys[i].key;
-                keys[i] = [
+        let legacy_enabled: Option<bool> =
+            serde_json::from_value(data.remove("Enabled").unwrap_or_default())?;
+        let mut shortcuts: ActionMap<Option<StoredShortcut>> = Default::default();
+        for (field, value) in data {
+            if let Ok(action) = Action::deserialize(serde_json::Value::String(field)) {
+                shortcuts[action as usize] = serde_json::from_value(value)?;
+            }
+        }
+        let mut settings = Self::default();
+        for action in Action::ALL {
+            let i = action as usize;
+            if let Some(value) = &shortcuts[i] {
+                settings.present[i] = value.present.unwrap_or(true);
+                settings.enabled[i] = value.enabled.or(legacy_enabled).unwrap_or(true);
+                settings.keys[i] = value.decode()?;
+            } else if matches!(action, Action::Like | Action::Dislike) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        for action in [Action::Previous, Action::Next] {
+            let i = action as usize;
+            if shortcuts[i].is_none() {
+                settings.enabled[i] = legacy_enabled.unwrap_or(true);
+                settings.keys[i] = [
                     DEFAULT_FLAGS,
                     DEFAULT_FLAGS | MOD_SHIFT,
                     MOD_CONTROL | MOD_SHIFT,
                 ]
                 .into_iter()
-                .map(|flags| Shortcut::new(flags, key))
-                .find(|key| !keys[..i].contains(key))
+                .map(|flags| Shortcut::new(flags, action.default_key()))
+                .find(|&key| !settings.conflicts(action, key))
                 .ok_or(io::ErrorKind::InvalidData)?;
             }
         }
-        if keys.iter().enumerate().any(|(i, k)| keys[..i].contains(k)) {
+        if settings
+            .actions()
+            .any(|a| settings.conflicts(a, settings.keys[a as usize]))
+        {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(Self { enabled, keys })
+        Ok(settings)
+    }
+
+    pub fn actions(&self) -> impl Iterator<Item = Action> + '_ {
+        Action::ALL
+            .into_iter()
+            .filter(|&a| self.present[a as usize])
+    }
+
+    pub fn is_active(&self, action: Action) -> bool {
+        self.present[action as usize] && self.enabled[action as usize]
     }
 
     pub fn any_enabled(&self) -> bool {
-        self.enabled.contains(&true)
+        self.actions().any(|a| self.enabled[a as usize])
     }
 
-    pub fn active_keys(&self) -> [Option<Shortcut>; 4] {
-        std::array::from_fn(|i| self.enabled[i].then_some(self.keys[i]))
+    pub fn active_keys(&self) -> ActionMap<Option<Shortcut>> {
+        Action::ALL.map(|a| self.is_active(a).then_some(self.keys[a as usize]))
+    }
+
+    fn conflicts(&self, action: Action, key: Shortcut) -> bool {
+        self.actions()
+            .any(|a| a != action && self.keys[a as usize] == key)
     }
 
     pub fn assign(&self, action: Action, key: Shortcut) -> Result<Self, &'static str> {
         key.validate()?;
-        if self
-            .keys
-            .iter()
-            .enumerate()
-            .any(|(i, &k)| i != action as usize && k == key)
-        {
+        if self.conflicts(action, key) {
             return Err("Эти клавиши уже назначены другой команде. Выберите другие.");
         }
         let mut next = *self;
+        next.present[action as usize] = true;
         next.keys[action as usize] = key;
         Ok(next)
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        let [like, dislike, previous, next] =
-            std::array::from_fn(|i| StoredShortcut::new(self.keys[i], self.enabled[i]));
-        let data = Profile {
-            like,
-            dislike,
-            legacy_enabled: None,
-            previous: Some(previous),
-            next: Some(next),
-        };
+        let data: BTreeMap<_, _> = Action::ALL
+            .into_iter()
+            .map(|action| {
+                let i = action as usize;
+                (
+                    action,
+                    StoredShortcut::new(self.keys[i], self.enabled[i], self.present[i]),
+                )
+            })
+            .collect();
         let bytes = serde_json::to_vec_pretty(&data)?;
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
@@ -258,7 +276,8 @@ mod tests {
         assert_eq!(Settings::load(&path).unwrap(), Settings::default());
         fs::write(&path, r#"{"Like":{"Modifiers":"Alt, Control","Key":"Left"},"Dislike":{"Modifiers":"None","Key":"NumPad0"},"Enabled":true}"#).unwrap();
         let data = Settings::load(&path).unwrap();
-        assert_eq!(data.enabled, [true; 4]);
+        assert_eq!(data.present, [true; Action::ALL.len()]);
+        assert_eq!(data.enabled, [true; Action::ALL.len()]);
         assert_eq!(data.keys[0].key, VK_LEFT);
         assert_eq!(data.keys[2].modifiers, DEFAULT_FLAGS | MOD_SHIFT);
         assert_eq!(data.keys[1], Shortcut::new(0, VK_NUMPAD0));
@@ -281,10 +300,10 @@ mod tests {
         ));
         fs::write(&path, r#"{"Like":{"Modifiers":"None","Key":"F6"},"Dislike":{"Modifiers":"Alt","Key":"F7"},"Enabled":false}"#).unwrap();
         let mut settings = Settings::load(&path).unwrap();
-        assert_eq!(settings.active_keys(), [None; 4]);
+        assert_eq!(settings.active_keys(), [None; Action::ALL.len()]);
         assert!(!settings.any_enabled());
         assert_eq!(settings.keys[0], Shortcut::new(0, VK_F6));
-        settings.enabled = [false, true, true, false];
+        settings.enabled[..4].copy_from_slice(&[false, true, true, false]);
         settings = settings
             .assign(Action::Next, Shortcut::new(0, VK_F8))
             .unwrap();
@@ -297,9 +316,41 @@ mod tests {
         assert_eq!(restored, settings);
         assert!(restored.any_enabled());
         assert_eq!(
-            restored.active_keys(),
+            restored.active_keys()[..4],
             [None, Some(settings.keys[1]), Some(settings.keys[2]), None]
         );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn removed_actions_keep_their_shortcuts_but_do_not_reserve_them() {
+        let path =
+            env::temp_dir().join(format!("YaMusicBinder.actions.{}.json", std::process::id()));
+        let mut settings = Settings::default()
+            .assign(Action::Like, Shortcut::new(MOD_ALT, VK_F8))
+            .unwrap();
+        settings.enabled[1] = false;
+        settings.present.fill(false);
+        settings.save(&path).unwrap();
+        let empty = Settings::load(&path).unwrap();
+        assert_eq!(empty, settings);
+        assert_eq!(empty.actions().count(), 0);
+        assert_eq!(empty.active_keys(), [None; Action::ALL.len()]);
+        assert!(!empty.any_enabled());
+
+        let next = empty.assign(Action::Next, empty.keys[0]).unwrap();
+        assert_eq!(
+            next.active_keys()[..4],
+            [None, None, None, Some(empty.keys[0])]
+        );
+        next.save(&path).unwrap();
+        let restored = Settings::load(&path).unwrap();
+        assert_eq!(restored, next);
+        assert!(restored.assign(Action::Like, restored.keys[0]).is_err());
+        let added = restored.assign(Action::Dislike, restored.keys[1]).unwrap();
+        assert!(added.present[1]);
+        assert!(!added.is_active(Action::Dislike));
+        assert!(added.assign(Action::Like, added.keys[1]).is_err());
         fs::remove_file(path).unwrap();
     }
 

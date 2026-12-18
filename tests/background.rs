@@ -203,6 +203,29 @@ fn disabled_shortcuts_are_free_and_other_commands_keep_their_ids() {
 }
 
 #[test]
+fn removing_an_action_releases_only_its_shortcut() {
+    let mut hotkeys = Hotkeys::new(null_mut());
+    let other = Hotkeys::new(null_mut());
+    let mut settings = Settings {
+        keys: [VK_F13, VK_F14, VK_F15, VK_F16].map(|key| Shortcut::new(MOD_ALT | MOD_SHIFT, key)),
+        ..Settings::default()
+    };
+    assert_eq!(hotkeys.bind(settings.active_keys()), None);
+    let key = settings.keys[1];
+    let message = ((key.key as isize) << 16) | key.modifiers as isize;
+    settings.present[1] = false;
+    assert_eq!(hotkeys.bind(settings.active_keys()), None);
+    assert_eq!(hotkeys.command(2, message), None);
+    other.check(key).unwrap();
+    for action in settings.actions() {
+        assert!(other.check(settings.keys[action as usize]).is_err());
+    }
+    let restored = settings.assign(Action::Dislike, key).unwrap();
+    assert_eq!(hotkeys.bind(restored.active_keys()), None);
+    assert_eq!(hotkeys.command(2, message), Some(Action::Dislike));
+}
+
+#[test]
 fn occupied_shortcut_can_be_retried_without_interrupting_another_action() {
     let mut hotkeys = Hotkeys::new(null_mut());
     let mut other = Hotkeys::new(null_mut());

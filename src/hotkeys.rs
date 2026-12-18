@@ -1,8 +1,9 @@
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum Action {
     Like,
     Dislike,
@@ -10,8 +11,19 @@ pub enum Action {
     Next,
 }
 
+pub type ActionMap<T> = [T; Action::ALL.len()];
+
 impl Action {
     pub const ALL: [Self; 4] = [Self::Like, Self::Dislike, Self::Previous, Self::Next];
+
+    pub fn default_key(self) -> u16 {
+        match self {
+            Self::Like => VK_F,
+            Self::Dislike => VK_D,
+            Self::Previous => VK_LEFT,
+            Self::Next => VK_RIGHT,
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -239,14 +251,14 @@ impl fmt::Display for Shortcut {
 
 pub struct Hotkeys {
     hwnd: HWND,
-    keys: [Option<Shortcut>; 4],
+    keys: ActionMap<Option<Shortcut>>,
 }
 
 impl Hotkeys {
     pub fn new(hwnd: HWND) -> Self {
         Self {
             hwnd,
-            keys: [None; 4],
+            keys: [None; Action::ALL.len()],
         }
     }
 
@@ -278,7 +290,7 @@ impl Hotkeys {
         self.bind(keys).map_or(Ok(()), Err)
     }
 
-    pub fn bind(&mut self, keys: [Option<Shortcut>; 4]) -> Option<String> {
+    pub fn bind(&mut self, keys: ActionMap<Option<Shortcut>>) -> Option<String> {
         for (i, current) in self.keys.iter_mut().enumerate() {
             if *current != keys[i] && current.take().is_some() {
                 unsafe {
@@ -302,7 +314,7 @@ impl Hotkeys {
     }
 
     pub fn release(&mut self) {
-        self.bind([None; 4]);
+        self.bind([None; Action::ALL.len()]);
     }
 
     pub fn command(&self, id: usize, data: isize) -> Option<Action> {

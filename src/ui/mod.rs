@@ -30,6 +30,9 @@ const SCROLL: u32 = WM_APP + 14;
 pub enum Event {
     Handled,
     Hide,
+    Manage,
+    Add(Action),
+    Remove(Action),
     Toggle(Action),
     Record(Action),
     Cancel,
@@ -71,7 +74,7 @@ fn paint(hwnd: HWND, id: usize, target: HDC) {
                     if id == 0 {
                         page.background(c, scroll_info(hwnd).nPos as f32 / page.scale);
                     } else {
-                        let state = if id <= TRAY {
+                        let state = if id < STATUS {
                             SendMessageW(hwnd, BM_GETSTATE, 0, 0) as u32
                         } else {
                             0
@@ -112,11 +115,11 @@ unsafe extern "system" fn control_proc(
                 return 0;
             }
             WM_ERASEBKGND => return 1,
-            WM_SETCURSOR if id <= TRAY => {
+            WM_SETCURSOR if id < STATUS => {
                 SetCursor(LoadCursorW(null_mut(), IDC_HAND));
                 return 1;
             }
-            WM_MOUSEMOVE if id <= TRAY && HOT.get() != id => {
+            WM_MOUSEMOVE if id < STATUS && HOT.get() != id => {
                 HOT.set(id);
                 TrackMouseEvent(&mut TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -269,7 +272,7 @@ impl Window {
                 );
             }
             for (id, slot) in window.controls.iter_mut().enumerate().skip(1) {
-                let class = if id <= TRAY {
+                let class = if id < STATUS {
                     w!("BUTTON")
                 } else {
                     w!("STATIC")
@@ -279,7 +282,7 @@ impl Window {
                     MODE..TRAY => BS_RADIOBUTTON,
                     _ => BS_PUSHBUTTON,
                 };
-                let style = WS_CHILD | kind as u32 | if id <= TRAY { WS_TABSTOP } else { 0 };
+                let style = WS_CHILD | kind as u32 | if id < STATUS { WS_TABSTOP } else { 0 };
                 let child = CreateWindowExW(
                     0,
                     class,
@@ -393,6 +396,13 @@ impl Window {
                 nPos: scroll,
                 ..Default::default()
             };
+            let focus = GetFocus();
+            let restore_focus = (1..STATUS)
+                .any(|id| self.controls[id] == focus && page.areas[id].height == 0.)
+                .then(|| page.view.recording.map_or(MANAGE, |a| ROW + a as usize));
+            if page.areas[HOT.get()].height == 0. {
+                HOT.set(0);
+            }
             let old = PAGE.replace(Some(page));
             PAGE.with_borrow(|slot| {
                 let page = slot.as_ref().unwrap();
@@ -424,6 +434,9 @@ impl Window {
                 );
             }
             self.place_children();
+            if let Some(id) = restore_focus {
+                self.focus(id);
+            }
         }
     }
 
@@ -504,7 +517,6 @@ impl Window {
     }
 
     fn focus(&self, id: usize) {
-        KEYBOARD.set(true);
         let info = scroll_info(self.hwnd);
         if info.nMax >= info.nPage as i32 && info.nPage > 0 {
             let rect = PAGE.with_borrow(|slot| {
@@ -526,7 +538,10 @@ impl Window {
         self.hwnd == msg.hwnd || self.controls[1..].contains(&msg.hwnd)
     }
 
-    fn click(&self, id: usize) -> Event {
+    fn click(&self, id: usize, view: &View) -> Event {
+        if !self.visible(id) {
+            return Event::Handled;
+        }
         match id {
             MINIMIZE => {
                 unsafe {
@@ -535,6 +550,15 @@ impl Window {
                 Event::Cancel
             }
             HIDE | TRAY => Event::Hide,
+            MANAGE => Event::Manage,
+            CHANGE..STATUS => {
+                let action = Action::ALL[id - CHANGE];
+                if view.settings.present[id - CHANGE] {
+                    Event::Remove(action)
+                } else {
+                    Event::Add(action)
+                }
+            }
             ROW..SWITCH => Event::Record(Action::ALL[id - ROW]),
             SWITCH..MODE => Event::Toggle(Action::ALL[id - SWITCH]),
             MODE..TRAY => Event::Mode(Startup::ALL[id - MODE]),
@@ -542,8 +566,16 @@ impl Window {
         }
     }
 
+    fn visible(&self, id: usize) -> bool {
+        PAGE.with_borrow(|slot| {
+            slot.as_ref()
+                .and_then(|page| page.areas.get(id))
+                .is_some_and(|area| area.height > 0.)
+        })
+    }
+
     fn special(&self, id: usize, l: LPARAM) -> Event {
-        if !(ROW..SWITCH).contains(&id) {
+        if !(ROW..SWITCH).contains(&id) || !self.visible(id) {
             return Event::Handled;
         }
         let mut menu = Menu::new();
@@ -580,7 +612,7 @@ impl Window {
         let w = msg.wParam;
         let l = msg.lParam;
         let event = match msg.message {
-            CLICK => self.click(w),
+            CLICK => self.click(w, view),
             BLUR => Event::Cancel,
             CONTEXT => self.special(w, l),
             RESCALE => {
@@ -606,28 +638,28 @@ impl Window {
                 let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
                 match w as u16 {
                     VK_TAB => {
-                        let order = [
-                            MINIMIZE,
-                            HIDE,
-                            ROW,
-                            SWITCH,
-                            ROW + 1,
-                            SWITCH + 1,
-                            ROW + 2,
-                            SWITCH + 2,
-                            ROW + 3,
-                            SWITCH + 3,
-                            MODE + view.mode as usize,
-                            TRAY,
-                        ];
+                        let order = view.tab_order();
                         let pos = order.iter().position(|&i| i == id);
                         let index = if shift {
                             pos.unwrap_or(0) + order.len() - 1
                         } else {
                             pos.map_or(0, |p| p + 1)
                         };
+                        KEYBOARD.set(true);
                         self.focus(order[index % order.len()]);
-                        Event::Cancel
+                        Event::Handled
+                    }
+                    VK_UP | VK_DOWN if view.managing && (MANAGE..STATUS).contains(&id) => {
+                        let count = Action::ALL.len();
+                        let next = match (id, w as u16) {
+                            (MANAGE, VK_DOWN) => 0,
+                            (MANAGE, _) => count - 1,
+                            (_, VK_DOWN) => (id - CHANGE + 1) % count,
+                            _ => (id - CHANGE + count - 1) % count,
+                        };
+                        KEYBOARD.set(true);
+                        self.focus(CHANGE + next);
+                        Event::Handled
                     }
                     VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN if (MODE..TRAY).contains(&id) => {
                         let offset = if matches!(w as u16, VK_LEFT | VK_UP) {
@@ -636,10 +668,12 @@ impl Window {
                             1
                         };
                         let new = MODE + (id - MODE + offset) % 3;
+                        KEYBOARD.set(true);
                         self.focus(new);
-                        self.click(new)
+                        self.click(new, view)
                     }
-                    VK_RETURN if l & (1 << 30) == 0 => self.click(id),
+                    VK_RETURN if l & (1 << 30) == 0 => self.click(id, view),
+                    VK_ESCAPE if view.managing => Event::Cancel,
                     VK_ESCAPE => Event::Hide,
                     VK_F10 if shift => self.special(id, -1),
                     _ => return None,

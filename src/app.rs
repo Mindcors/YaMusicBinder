@@ -68,20 +68,7 @@ pub fn run() -> Result<(), String> {
         return Ok(());
     };
     let path = Settings::path().map_err(|_| "Windows не сообщила путь к локальным настройкам.")?;
-    let tray = Tray::new()?;
-    let mut app = App {
-        hotkeys: Hotkeys::new(tray.hwnd),
-        tray,
-        show_tray: !watch,
-        view: View::default(),
-        window: None,
-        position: None,
-        path,
-        player: None,
-        scan: Instant::now(),
-        job: None,
-        pressed: None,
-    };
+    let mut app = App::new(path, !watch)?;
     let error = match Settings::load(&app.path) {
         Ok(settings) => {
             app.view.settings = settings;
@@ -107,6 +94,23 @@ pub fn run() -> Result<(), String> {
 }
 
 impl App {
+    fn new(path: PathBuf, show_tray: bool) -> Result<Self, String> {
+        let tray = Tray::new()?;
+        Ok(Self {
+            hotkeys: Hotkeys::new(tray.hwnd),
+            tray,
+            show_tray,
+            view: View::default(),
+            window: None,
+            position: None,
+            path,
+            player: None,
+            scan: Instant::now(),
+            job: None,
+            pressed: None,
+        })
+    }
+
     fn pump(&mut self, event: OwnedHandle) -> Result<(), String> {
         loop {
             let mut handles = [event.as_raw_handle(), null_mut(), null_mut()];
@@ -246,7 +250,7 @@ impl App {
             self.monitor();
         }
         if self.job.is_some()
-            || !self.view.settings.enabled[action as usize]
+            || !self.view.settings.is_active(action)
             || self.view.recording.is_some()
         {
             return;
@@ -283,10 +287,17 @@ impl App {
             } else if !self.view.key_error.is_empty() {
                 "Проверьте настройки".to_owned()
             } else {
-                let tip = ["Нравится", "Не нравится", "Назад", "Вперёд"]
+                let tip = Action::ALL
                     .into_iter()
                     .zip(settings.active_keys())
-                    .filter_map(|(label, key)| key.map(|key| format!("{label}  {key}")))
+                    .filter_map(|(action, key)| {
+                        let label = match action {
+                            Action::Previous => "Назад",
+                            Action::Next => "Вперёд",
+                            _ => action.label(),
+                        };
+                        Some(format!("{label}  {}", key?))
+                    })
                     .collect::<Vec<_>>()
                     .join("\n");
                 if tip.encode_utf16().count() > 113 {
@@ -305,7 +316,7 @@ impl App {
     fn apply(&mut self, error: Option<String>) {
         if let Some(job) = &self.job
             && (self.player.as_ref().is_none_or(|p| p.pid != job.pid)
-                || !self.view.settings.enabled[job.action as usize]
+                || !self.view.settings.is_active(job.action)
                 || self.view.recording.is_some())
         {
             job.cancel();
@@ -350,8 +361,18 @@ impl App {
 
     fn record(&mut self, action: Option<Action>) {
         self.pressed = None;
+        self.view.managing = false;
         self.view.recording = action;
         self.apply(None);
+    }
+
+    fn cancel(&mut self) {
+        if self.view.recording.is_some() {
+            self.record(None);
+        } else if self.view.managing {
+            self.view.managing = false;
+            self.update();
+        }
     }
 
     fn handle(&mut self, event: Event) {
@@ -361,15 +382,24 @@ impl App {
                 if let Some(window) = self.window.take() {
                     self.position = Some(window.position());
                 }
-                if self.view.recording.is_some() {
-                    self.record(None);
+                self.cancel();
+            }
+            Event::Cancel => self.cancel(),
+            Event::Manage => {
+                self.view.managing = !self.view.managing;
+                if self.view.recording.take().is_some() {
+                    self.pressed = None;
+                    self.apply(None);
+                } else {
+                    self.update();
                 }
             }
-            Event::Cancel => {
-                if self.view.recording.is_some() {
-                    self.record(None);
-                }
+            Event::Remove(action) => {
+                let mut settings = self.view.settings;
+                settings.present[action as usize] = false;
+                self.save(settings);
             }
+            Event::Add(action) => self.assign(action, self.view.settings.keys[action as usize]),
             Event::Toggle(action) => {
                 let mut settings = self.view.settings;
                 let i = action as usize;
@@ -390,12 +420,10 @@ impl App {
             }
             Event::Special(action, shortcut) => {
                 self.record(Some(action));
-                self.assign(shortcut);
+                self.assign(action, shortcut);
             }
             Event::Mode(mode) => {
-                if self.view.recording.is_some() {
-                    self.record(None);
-                }
+                self.cancel();
                 match mode.save() {
                     Ok(()) => self.read_mode(),
                     Err(error) => self.view.start_error = error.into(),
@@ -416,17 +444,14 @@ impl App {
         }
     }
 
-    fn assign(&mut self, key: Shortcut) {
-        let Some(action) = self.view.recording else {
-            return;
-        };
+    fn assign(&mut self, action: Action, key: Shortcut) {
         let next = self
             .view
             .settings
             .assign(action, key)
             .map_err(String::from)
             .and_then(|data| {
-                if data.enabled[action as usize] {
+                if data.is_active(action) {
                     if self.view.connected {
                         self.hotkeys.enable(action, key)?;
                     } else {
@@ -438,8 +463,9 @@ impl App {
         match next {
             Ok(data) => self.save(data),
             Err(error) => {
-                self.view.key_error = error;
-                self.update();
+                self.view.managing = false;
+                self.view.recording = Some(action);
+                self.apply(Some(error));
             }
         }
     }
@@ -466,9 +492,10 @@ impl App {
                     self.pressed
                         .get_or_insert(Shortcut::new(held_modifiers(), key));
                 }
-                if self.pressed.is_some_and(|k| k.key == key) {
-                    let shortcut = self.pressed.take().unwrap();
-                    self.assign(shortcut);
+                if let Some(action) = self.view.recording
+                    && let Some(shortcut) = self.pressed.take_if(|k| k.key == key)
+                {
+                    self.assign(action, shortcut);
                 }
             }
             _ => return false,
@@ -482,5 +509,70 @@ impl Drop for App {
         if let Some(job) = &self.job {
             job.cancel();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn adding_an_action_with_a_reused_key_waits_for_a_new_shortcut() {
+        let path = env::temp_dir().join(format!("YaMusicBinder.reuse.{}.json", std::process::id()));
+        let mut app = App::new(path.clone(), false).unwrap();
+        let original = Shortcut::new(MOD_ALT | MOD_SHIFT, VK_F22);
+        app.view.settings.keys[0] = original;
+        app.handle(Event::Manage);
+        app.handle(Event::Remove(Action::Like));
+        assert!(app.view.managing);
+        assert!(!Settings::load(&path).unwrap().present[0]);
+        app.handle(Event::Manage);
+        app.handle(Event::Special(Action::Next, original));
+        let saved = Settings::load(&path).unwrap();
+        assert_eq!(saved.keys[3], original);
+
+        app.handle(Event::Manage);
+        app.handle(Event::Add(Action::Like));
+        assert!(!app.view.managing);
+        assert_eq!(app.view.recording, Some(Action::Like));
+        assert!(!app.view.key_error.is_empty());
+        app.handle(Event::Cancel);
+        assert_eq!(app.view.recording, None);
+        assert_eq!(app.view.settings, saved);
+        assert_eq!(Settings::load(&path).unwrap(), saved);
+
+        app.handle(Event::Manage);
+        app.handle(Event::Add(Action::Like));
+        let replacement = Shortcut::new(MOD_ALT | MOD_SHIFT, VK_F23);
+        app.assign(Action::Like, replacement);
+        assert_eq!(app.view.recording, None);
+        assert!(app.view.key_error.is_empty());
+        let restored = Settings::load(&path).unwrap();
+        assert_eq!(restored.active_keys()[0], Some(replacement));
+        assert_eq!(restored.active_keys()[3], Some(original));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_removal_keeps_the_action_and_allows_retry() {
+        let path = env::temp_dir().join(format!("YaMusicBinder.retry.{}.json", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let mut app = App::new(path.join("settings.json"), false).unwrap();
+        let temporary = app.path.with_extension("json.tmp");
+        fs::create_dir(&temporary).unwrap();
+        app.handle(Event::Manage);
+        app.handle(Event::Remove(Action::Previous));
+        assert_eq!(app.view.settings, Settings::default());
+        assert!(!app.view.key_error.is_empty());
+        assert!(app.view.managing);
+        fs::remove_dir(temporary).unwrap();
+        app.handle(Event::Remove(Action::Previous));
+        assert!(!app.view.settings.present[2]);
+        assert!(app.view.key_error.is_empty());
+        app.handle(Event::Hide);
+        assert!(!app.view.managing);
+        fs::remove_file(app.path.as_path()).unwrap();
+        fs::remove_dir(path).unwrap();
     }
 }
