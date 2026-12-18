@@ -181,7 +181,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 let mut rect = RECT::default();
                 GetClientRect(hwnd, &mut rect);
                 let scale = GetDpiForWindow(hwnd) as f32 / 96.;
-                let top = (52. * scale).round() as i32 - scroll_info(hwnd).nPos;
+                let top = (52. * scale).round() as i32;
                 if p.y < top && p.x < rect.right - (92. * scale).round() as i32 {
                     HTCAPTION as isize
                 } else {
@@ -230,6 +230,7 @@ fn point(l: LPARAM) -> POINT {
 pub struct Window {
     hwnd: HWND,
     controls: [HWND; COUNT],
+    clipped: [Cell<bool>; COUNT],
     _graphics: Graphics,
 }
 
@@ -246,6 +247,7 @@ impl Window {
         let mut window = Self {
             hwnd,
             controls: [null_mut(); COUNT],
+            clipped: [const { Cell::new(false) }; COUNT],
             _graphics: graphics,
         };
         unsafe {
@@ -386,7 +388,16 @@ impl Window {
             });
             let x = origin.x.clamp(work.left, work.right - width);
             let y = origin.y.clamp(work.top, work.bottom - height);
-            let scroll = scroll_info(hwnd).nPos;
+            let scroll = PAGE.with_borrow(|slot| {
+                if slot
+                    .as_ref()
+                    .is_some_and(|p| p.view.managing == page.view.managing)
+                {
+                    scroll_info(hwnd).nPos
+                } else {
+                    0
+                }
+            });
             let info = SCROLLINFO {
                 cbSize: size_of::<SCROLLINFO>() as u32,
                 fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
@@ -398,8 +409,13 @@ impl Window {
             };
             let focus = GetFocus();
             let restore_focus = (1..STATUS)
-                .any(|id| self.controls[id] == focus && page.areas[id].height == 0.)
-                .then(|| page.view.recording.map_or(MANAGE, |a| ROW + a as usize));
+                .find(|&id| self.controls[id] == focus)
+                .and_then(|id| {
+                    page.view
+                        .recording
+                        .map(|a| ROW + a as usize)
+                        .or_else(|| (page.areas[id].height == 0.).then_some(MANAGE))
+                });
             if page.areas[HOT.get()].height == 0. {
                 HOT.set(0);
             }
@@ -444,21 +460,46 @@ impl Window {
         let scroll = scroll_info(self.hwnd).nPos;
         PAGE.with_borrow(|slot| {
             let page = slot.as_ref().unwrap();
+            let top = (CONTENT_TOP * page.scale).round() as i32;
             for id in 1..COUNT {
                 let bounds = page.areas[id].pixels(page.scale);
-                let show = if bounds.bottom > bounds.top {
+                let width = bounds.right - bounds.left;
+                let height = bounds.bottom - bounds.top;
+                let y = if pinned(id) {
+                    bounds.top
+                } else {
+                    bounds.top - scroll
+                };
+                let clip = if pinned(id) {
+                    0
+                } else {
+                    (top - y).clamp(0, height)
+                };
+                let show = if height > 0 {
                     SWP_SHOWWINDOW
                 } else {
                     SWP_HIDEWINDOW
                 };
                 unsafe {
+                    if clip > 0 {
+                        let region = CreateRectRgn(0, clip, width, height);
+                        if !region.is_null() {
+                            if SetWindowRgn(self.controls[id], region, 0) != 0 {
+                                self.clipped[id].set(true);
+                            } else {
+                                DeleteObject(region);
+                            }
+                        }
+                    } else if self.clipped[id].replace(false) {
+                        SetWindowRgn(self.controls[id], null_mut(), 0);
+                    }
                     SetWindowPos(
                         self.controls[id],
                         null_mut(),
                         bounds.left,
-                        bounds.top - scroll,
-                        bounds.right - bounds.left,
-                        bounds.bottom - bounds.top,
+                        y,
+                        width,
+                        height,
                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | show,
                     );
                 }
@@ -518,13 +559,16 @@ impl Window {
 
     fn focus(&self, id: usize) {
         let info = scroll_info(self.hwnd);
-        if info.nMax >= info.nPage as i32 && info.nPage > 0 {
-            let rect = PAGE.with_borrow(|slot| {
+        if !pinned(id) && info.nMax >= info.nPage as i32 && info.nPage > 0 {
+            let (rect, top) = PAGE.with_borrow(|slot| {
                 let page = slot.as_ref().unwrap();
-                page.areas[id].pixels(page.scale)
+                (
+                    page.focus_area(id).pixels(page.scale),
+                    (CONTENT_TOP * page.scale).round() as i32,
+                )
             });
-            if rect.top < info.nPos {
-                self.set_scroll(rect.top);
+            if rect.top < info.nPos + top {
+                self.set_scroll(rect.top - top);
             } else if rect.bottom > info.nPos + info.nPage as i32 {
                 self.set_scroll(rect.bottom - info.nPage as i32);
             }

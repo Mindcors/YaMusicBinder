@@ -1,4 +1,4 @@
-use crate::hotkeys::Action;
+use crate::hotkeys::{Action, ActionMap};
 use std::collections::VecDeque;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::System::Com::{
-    COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, IDispatch,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    IDispatch,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
@@ -229,25 +230,80 @@ fn walk(root: IAccessible, limit: usize, mut visit: impl FnMut(&IAccessible, u32
     }
 }
 
-fn command_for(name: &str) -> Option<Action> {
+fn actions_for(role: u32, name: &str) -> &'static [Action] {
+    use Action::*;
+    if role == ROLE_SYSTEM_SLIDER {
+        return match name {
+            "Управление громкостью"
+            | "Manage volume"
+            | "Volume"
+            | "Дауыс деңгейін басқару"
+            | "Tovush balandligini boshqarish" => &[VolumeUp, VolumeDown],
+            "Управление таймкодом"
+            | "Manage time code"
+            | "Таймкодты басқару"
+            | "Taymkod bilan boshqarish" => &[SeekBackward, SeekForward],
+            _ => &[],
+        };
+    }
+    if !matches!(role, ROLE_SYSTEM_PUSHBUTTON | ROLE_SYSTEM_CHECKBUTTON) {
+        return &[];
+    }
     match name {
-        "Нравится" | "Like" | "Ұнайды" | "Yoqadi" => Some(Action::Like),
-        "Не нравится" | "I don't like it" | "Ұнамайды" | "Yoqmaydi" => {
-            Some(Action::Dislike)
-        }
+        "Нравится" | "Like" | "Ұнайды" | "Yoqadi" => &[Like],
+        "Не нравится" | "I don't like it" | "Ұнамайды" | "Yoqmaydi" => &[Dislike],
         "Предыдущая песня"
         | "Предыдущий трек"
         | "Previous song"
         | "Previous track"
         | "Алдыңғы ән"
-        | "Avvalgi tarona" => Some(Action::Previous),
+        | "Avvalgi tarona" => &[Previous],
         "Следующая песня"
         | "Следующий трек"
         | "Next song"
         | "Next track"
         | "Келесі ән"
-        | "Keyingi tarona" => Some(Action::Next),
-        _ => None,
+        | "Keyingi tarona" => &[Next],
+        "Воспроизведение"
+        | "Воспроизвести"
+        | "Пауза"
+        | "Playback"
+        | "Play"
+        | "Pause"
+        | "Ойнату"
+        | "Үзіліс"
+        | "Ijro"
+        | "Pauza" => &[PlayPause],
+        "Выключить звук"
+        | "Включить звук"
+        | "Turn off sound"
+        | "Turn on sound"
+        | "Mute"
+        | "Unmute"
+        | "Дыбысты өшіру"
+        | "Дыбысты қосу"
+        | "Tovushni o‘chirish"
+        | "Tovushni yoqish" => &[Mute],
+        "В случайном порядке"
+        | "Перемешать"
+        | "Shuffle"
+        | "Кездейсоқ тәртіпте"
+        | "Tasodifiy tartibda" => &[Shuffle],
+        "Повтор"
+        | "Повторять"
+        | "Повтор списка воспроизведения"
+        | "Повтор трека"
+        | "Repeat"
+        | "Repeat playlist"
+        | "Repeat track"
+        | "Қайталау"
+        | "Ойнату тізімінің қайталануы"
+        | "Тректің қайталануы"
+        | "Takror"
+        | "Takrorlash"
+        | "Pleylistni takroran ijro etish"
+        | "Trek takrorlanishi" => &[Repeat],
+        _ => &[],
     }
 }
 
@@ -257,9 +313,9 @@ fn name(node: &IAccessible) -> String {
         .to_string()
 }
 
-type Buttons = [Option<IAccessible>; 4];
+type Controls = ActionMap<Option<IAccessible>>;
 
-fn controls(pid: u32, windows: Vec<HWND>) -> Option<Buttons> {
+fn controls(pid: u32, windows: Vec<HWND>, target: Option<Action>) -> Option<Controls> {
     for window in windows {
         if owner(window) != pid {
             continue;
@@ -267,25 +323,31 @@ fn controls(pid: u32, windows: Vec<HWND>) -> Option<Buttons> {
         let Some(root) = client(window) else {
             continue;
         };
-        let mut buttons: Buttons = Default::default();
+        let mut controls: Controls = Default::default();
         walk(root, 650, |node, role| {
             if !matches!(role, ROLE_SYSTEM_PANE | ROLE_SYSTEM_GROUPING)
                 || !matches!(name(node).as_str(), "Плеер" | "Player" | "Pleyer")
             {
                 return false;
             }
-            walk(node.clone(), 180, |button, role| {
-                if matches!(role, ROLE_SYSTEM_PUSHBUTTON | ROLE_SYSTEM_CHECKBUTTON)
-                    && let Some(action) = command_for(&name(button))
-                {
-                    buttons[action as usize].get_or_insert_with(|| button.clone());
+            walk(node.clone(), 180, |control, role| {
+                if matches!(
+                    role,
+                    ROLE_SYSTEM_PUSHBUTTON | ROLE_SYSTEM_CHECKBUTTON | ROLE_SYSTEM_SLIDER
+                ) {
+                    for &action in actions_for(role, &name(control)) {
+                        controls[action as usize].get_or_insert_with(|| control.clone());
+                    }
                 }
-                buttons.iter().all(Option::is_some)
+                target.map_or_else(
+                    || controls.iter().all(Option::is_some),
+                    |action| controls[action as usize].is_some(),
+                )
             });
-            buttons.iter().any(Option::is_some)
+            controls.iter().any(Option::is_some)
         });
-        if buttons.iter().any(Option::is_some) {
-            return Some(buttons);
+        if controls.iter().any(Option::is_some) {
+            return Some(controls);
         }
     }
     None
@@ -302,6 +364,42 @@ pub const TIMEOUT: &str = "Плеер долго не отвечает. Пров
 const NOT_FOUND: &str = "Не удалось найти кнопки плеера. Включите трек в Яндекс Музыке.";
 const FAILED: &str = "Плеер не ответил. Проверьте трек в Яндекс Музыке.";
 
+fn slider(node: &IAccessible) -> ComResult<IUIAutomationRangeValuePattern> {
+    unsafe {
+        let client: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+        client
+            .ElementFromIAccessible(node, 0)?
+            .GetCurrentPatternAs(UIA_RangeValuePatternId)
+    }
+}
+
+fn adjusted_value(action: Action, value: f64, min: f64, max: f64) -> Option<f64> {
+    if !value.is_finite() || !min.is_finite() || !max.is_finite() || min >= max {
+        return None;
+    }
+    let step = match action {
+        Action::VolumeUp => (max - min) / 20.,
+        Action::VolumeDown => -(max - min) / 20.,
+        Action::SeekForward => 10.,
+        Action::SeekBackward => -10.,
+        _ => return None,
+    };
+    Some((value + step).clamp(min, max))
+}
+
+fn adjustment(node: &IAccessible, action: Action) -> ComResult<Option<(f64, f64)>> {
+    let range = slider(node)?;
+    unsafe {
+        if range.CurrentIsReadOnly()?.as_bool() {
+            return Ok(None);
+        }
+        let current = range.CurrentValue()?;
+        let min = range.CurrentMinimum()?;
+        let max = range.CurrentMaximum()?;
+        Ok(adjusted_value(action, current, min, max).map(|next| (current, next)))
+    }
+}
+
 pub fn send(pid: u32, action: Action, cancelled: &AtomicBool) -> Result<(), &'static str> {
     let _apartment = Apartment::enter().map_err(|_| FAILED)?;
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -317,10 +415,10 @@ pub fn send(pid: u32, action: Action, cancelled: &AtomicBool) -> Result<(), &'st
         if cancelled.load(Ordering::Acquire) {
             return Ok(());
         }
-        let Some(buttons) = controls(pid, windows) else {
+        let Some(controls) = controls(pid, windows, Some(action)) else {
             continue;
         };
-        let Some(node) = &buttons[action as usize] else {
+        let Some(node) = &controls[action as usize] else {
             return Err(UNAVAILABLE);
         };
         match available(node) {
@@ -329,16 +427,32 @@ pub fn send(pid: u32, action: Action, cancelled: &AtomicBool) -> Result<(), &'st
             Ok(true) => {}
         }
         let child = VARIANT::from(0i32);
-        if !unsafe { node.get_accDefaultAction(&child) }.is_ok_and(|value| !value.is_empty()) {
-            continue;
-        }
+        let value = if action.is_adjustment() {
+            match adjustment(node, action) {
+                Ok(Some((current, next))) if current == next => return Ok(()),
+                Ok(Some((_, next))) => Some(next),
+                _ if wait < 120 => continue,
+                _ => return Err(UNAVAILABLE),
+            }
+        } else {
+            if !unsafe { node.get_accDefaultAction(&child) }.is_ok_and(|value| !value.is_empty()) {
+                continue;
+            }
+            None
+        };
         if cancelled.load(Ordering::Acquire) {
             return Ok(());
         }
         if Instant::now() >= deadline {
             return Err(TIMEOUT);
         }
-        return unsafe { node.accDoDefaultAction(&child) }.map_err(|_| FAILED);
+        return unsafe {
+            match value {
+                Some(next) => node.put_accValue(&child, &next.to_string().into()),
+                None => node.accDoDefaultAction(&child),
+            }
+        }
+        .map_err(|_| FAILED);
     }
     Err(NOT_FOUND)
 }
@@ -349,9 +463,26 @@ mod tests {
 
     #[test]
     fn exact_names_only() {
-        assert_eq!(command_for("Не нравится"), Some(Action::Dislike));
-        assert_eq!(command_for("Next song"), Some(Action::Next));
-        assert_eq!(command_for("Нравится в плейлисте"), None);
+        let button = |label| actions_for(ROLE_SYSTEM_PUSHBUTTON, label);
+        assert_eq!(button("Не нравится"), &[Action::Dislike]);
+        assert_eq!(button("Next song"), &[Action::Next]);
+        assert!(button("Нравится в плейлисте").is_empty());
+        assert_eq!(button("Воспроизведение"), button("Пауза"));
+        assert_eq!(button("Turn on sound"), button("Выключить звук"));
+        assert!(button("Управление громкостью").is_empty());
+        assert!(actions_for(ROLE_SYSTEM_SLIDER, "Пауза").is_empty());
+    }
+
+    #[test]
+    fn volume_and_playback_position_stay_within_the_player_range() {
+        use Action::*;
+        assert_eq!(adjusted_value(VolumeUp, 0.99, 0., 1.), Some(1.));
+        assert_eq!(adjusted_value(VolumeDown, 0.03, 0., 1.), Some(0.));
+        assert_eq!(adjusted_value(VolumeDown, 60., 0., 100.), Some(55.));
+        assert_eq!(adjusted_value(SeekBackward, 2., 0., 150.), Some(0.));
+        assert_eq!(adjusted_value(SeekForward, 30., 0., 35.), Some(35.));
+        assert_eq!(adjusted_value(SeekForward, 10., 0., 0.), None);
+        assert_eq!(adjusted_value(VolumeUp, f64::NAN, 0., 1.), None);
     }
 
     #[test]
@@ -362,10 +493,30 @@ mod tests {
         for _ in 0..10 {
             let windows = refresh(music.pid).expect("Player window disappeared");
             thread::sleep(Duration::from_millis(180));
-            if let Some(buttons) = controls(music.pid, windows) {
+            if let Some(controls) = controls(music.pid, windows, None) {
                 for action in Action::ALL {
-                    let button = buttons[action as usize].as_ref().expect("Missing button");
-                    println!("{} available={}", name(button), available(button).unwrap());
+                    let Some(node) = &controls[action as usize] else {
+                        println!("{} unavailable", action.label());
+                        assert!(!action.initially_present(), "Missing {}", action.label());
+                        continue;
+                    };
+                    println!(
+                        "{}: {} available={}",
+                        action.label(),
+                        name(node),
+                        available(node).unwrap()
+                    );
+                    if action.is_adjustment() {
+                        let range = slider(node).unwrap();
+                        unsafe {
+                            println!(
+                                "range {}..{} read-only={}",
+                                range.CurrentMinimum().unwrap(),
+                                range.CurrentMaximum().unwrap(),
+                                range.CurrentIsReadOnly().unwrap().as_bool()
+                            );
+                        }
+                    }
                 }
                 return;
             }

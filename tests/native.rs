@@ -30,7 +30,7 @@ fn native_roles() {
             let visible = IsWindowVisible(control) != 0;
             if id >= actions {
                 assert_eq!(visible, managing);
-            } else if (3..modes).contains(&id) && managing {
+            } else if (3..=tray).contains(&id) && managing {
                 assert!(!visible);
             } else if !(3..modes).contains(&id) {
                 assert!(visible);

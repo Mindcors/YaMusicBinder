@@ -1,81 +1,16 @@
+mod fixture;
+
+use fixture::{Fixture, wait_until};
 use std::io;
-use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
-use std::process::{Child, Command};
 use std::ptr::null_mut;
 use std::sync::atomic::AtomicBool;
 use std::thread;
-use std::time::{Duration, Instant};
-use std::{env, fs};
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use std::time::Instant;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
-use yamusicbinder::hotkeys::{Action, Hotkeys, Shortcut};
+use yamusicbinder::hotkeys::{Action, ActionMap, Hotkeys, Shortcut};
 use yamusicbinder::player;
 use yamusicbinder::settings::Settings;
-
-struct Fixture {
-    folder: PathBuf,
-    child: Child,
-}
-
-impl Fixture {
-    fn new(layout: &str) -> Self {
-        let electron = env::var_os("YMB_ELECTRON").expect("Set YMB_ELECTRON to electron.exe");
-        let folder = env::temp_dir().join(format!(
-            "YaMusicBinder-fixture-{}-{layout}",
-            std::process::id()
-        ));
-        fs::create_dir(&folder).unwrap();
-        let child = Command::new(electron)
-            .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/player.cjs"))
-            .arg(&folder)
-            .arg(layout)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .unwrap();
-        let fixture = Self { folder, child };
-        wait_until(|| fixture.events() == "ready\n");
-        fixture
-    }
-
-    fn events(&self) -> String {
-        fs::read_to_string(self.folder.join("events.log")).unwrap_or_default()
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::write(self.folder.join("done"), []);
-        let start = Instant::now();
-        while matches!(self.child.try_wait(), Ok(None)) && start.elapsed() < Duration::from_secs(5)
-        {
-            thread::sleep(Duration::from_millis(40));
-        }
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-        if self.folder.parent() == Some(env::temp_dir().as_path())
-            && self
-                .folder
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("YaMusicBinder-fixture-")
-        {
-            let _ = fs::remove_dir_all(&self.folder);
-        }
-    }
-}
-
-fn wait_until(mut condition: impl FnMut() -> bool) {
-    let start = Instant::now();
-    while !condition() {
-        assert!(start.elapsed() < Duration::from_secs(7), "Event timeout");
-        thread::sleep(Duration::from_millis(15));
-    }
-}
 
 fn press_twice(key: u16) {
     let inputs = [0, 0, KEYEVENTF_KEYUP].map(|flags| INPUT {
@@ -97,6 +32,10 @@ fn next_hotkey() -> Option<MSG> {
     (unsafe { PeekMessageW(&mut m, null_mut(), WM_HOTKEY, WM_HOTKEY, PM_REMOVE) } != 0).then_some(m)
 }
 
+fn test_keys(flags: u32) -> ActionMap<Shortcut> {
+    std::array::from_fn(|i| Shortcut::new(flags, VK_F13 + i as u16))
+}
+
 #[test]
 #[ignore = "Requires Electron and free F19, F20, F23 and F24 keys"]
 fn hidden_controls() {
@@ -104,7 +43,6 @@ fn hidden_controls() {
         let fixture = Fixture::new(layout);
         let keys = [VK_F23, VK_F24, VK_F19, VK_F20].map(|vk| Shortcut::new(0, vk));
         let mut hotkeys = Hotkeys::new(null_mut());
-        assert_eq!(hotkeys.bind(keys.map(Some)), None);
         let foreground = unsafe { GetForegroundWindow() };
         let mut expected = "ready\n".to_string();
         let running = AtomicBool::new(false);
@@ -115,9 +53,28 @@ fn hidden_controls() {
             (Action::Dislike, "Не нравится false"),
             (Action::Previous, "Предыдущая песня"),
             (Action::Next, "Следующая песня"),
+            (Action::PlayPause, "Воспроизведение"),
+            (Action::PlayPause, "Пауза"),
+            (Action::VolumeUp, "Управление громкостью 0.71"),
+            (Action::VolumeDown, "Управление громкостью 0.66"),
+            (Action::Mute, "Выключить звук"),
+            (Action::Mute, "Включить звук"),
+            (Action::SeekForward, "Управление таймкодом 40"),
+            (Action::SeekBackward, "Управление таймкодом 30"),
+            (Action::Shuffle, "В случайном порядке true"),
+            (Action::Repeat, "Повтор"),
+            (Action::Repeat, "Повтор списка воспроизведения"),
+            (Action::Repeat, "Повтор трека"),
         ] {
             let start = Instant::now();
-            press_twice(keys[command as usize].key);
+            let index = command as usize;
+            let base = index / keys.len() * keys.len();
+            let mut bindings = [None; Action::ALL.len()];
+            for (slot, key) in bindings[base..].iter_mut().zip(keys) {
+                *slot = Some(key);
+            }
+            assert_eq!(hotkeys.bind(bindings), None);
+            press_twice(keys[index - base].key);
             let mut message = None;
             wait_until(|| {
                 message = next_hotkey();
@@ -137,10 +94,16 @@ fn hidden_controls() {
             wait_until(|| fixture.events().len() >= expected.len());
             assert_eq!(fixture.events(), expected);
             assert!(next_hotkey().is_none(), "Held key repeated");
+            let current = unsafe { GetForegroundWindow() };
+            let mut active_pid = 0;
+            unsafe {
+                GetWindowThreadProcessId(current, &mut active_pid);
+            }
             assert_eq!(
-                unsafe { GetForegroundWindow() },
+                current,
                 foreground,
-                "Foreground changed during test"
+                "{command:?} active pid {active_pid}, player pid {}",
+                fixture.child.id()
             );
             println!("{layout} {label} {:?}", start.elapsed());
         }
@@ -161,17 +124,16 @@ fn hidden_controls() {
 #[test]
 fn conflicts_and_release() {
     let mut hotkeys = Hotkeys::new(null_mut());
-    let keys =
-        [VK_F17, VK_F18, VK_F21, VK_F22].map(|key| Shortcut::new(MOD_ALT | MOD_CONTROL, key));
+    let keys = test_keys(MOD_ALT | MOD_CONTROL);
     assert_eq!(hotkeys.bind(keys.map(Some)), None);
     let other = Hotkeys::new(null_mut());
     for key in keys {
         assert!(other.check(key).is_err());
     }
     assert_eq!(hotkeys.command(0, 0), None);
-    assert_eq!(hotkeys.command(5, 0), None);
+    assert_eq!(hotkeys.command(Action::ALL.len() + 1, 0), None);
     assert_eq!(hotkeys.command(1, 0), None);
-    let data = ((VK_F17 as isize) << 16) | 3;
+    let data = ((VK_F13 as isize) << 16) | 3;
     assert_eq!(hotkeys.command(1, data), Some(Action::Like));
     drop(hotkeys);
     for key in keys {
@@ -184,11 +146,11 @@ fn disabled_shortcuts_are_free_and_other_commands_keep_their_ids() {
     let mut hotkeys = Hotkeys::new(null_mut());
     let other = Hotkeys::new(null_mut());
     let mut settings = Settings {
-        keys: [VK_F13, VK_F14, VK_F15, VK_F16]
-            .map(|key| Shortcut::new(MOD_ALT | MOD_CONTROL | MOD_SHIFT, key)),
+        keys: test_keys(MOD_ALT | MOD_CONTROL | MOD_SHIFT),
+        present: [true; Action::ALL.len()],
         ..Settings::default()
     };
-    for mask in (0..16).rev().chain([15]) {
+    for mask in [0xfff, 0xaaa, 0x555, 0x00f, 0xf00, 0x000, 0xfff] {
         settings.enabled = std::array::from_fn(|i| mask & (1 << i) != 0);
         assert_eq!(hotkeys.bind(settings.active_keys()), None);
         for (i, key) in settings.keys.iter().enumerate() {
@@ -207,7 +169,8 @@ fn removing_an_action_releases_only_its_shortcut() {
     let mut hotkeys = Hotkeys::new(null_mut());
     let other = Hotkeys::new(null_mut());
     let mut settings = Settings {
-        keys: [VK_F13, VK_F14, VK_F15, VK_F16].map(|key| Shortcut::new(MOD_ALT | MOD_SHIFT, key)),
+        keys: test_keys(MOD_ALT | MOD_SHIFT),
+        present: [true; Action::ALL.len()],
         ..Settings::default()
     };
     assert_eq!(hotkeys.bind(settings.active_keys()), None);

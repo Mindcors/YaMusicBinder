@@ -3,6 +3,7 @@ use crate::platform::{self, Tray, TrayCommand};
 use crate::player::{self, Player};
 use crate::settings::{Settings, Startup};
 use crate::ui::{Event, View, Window};
+use std::collections::VecDeque;
 use std::env;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::PathBuf;
@@ -19,6 +20,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const POLL: Duration = Duration::from_secs(2);
+const MAX_ADJUSTMENT_AGE: Duration = Duration::from_secs(1);
 
 struct Job {
     pid: u32,
@@ -26,10 +28,15 @@ struct Job {
     handle: JoinHandle<Result<(), &'static str>>,
     cancelled: Arc<AtomicBool>,
     deadline: Instant,
+    pending: VecDeque<(Action, Instant)>,
 }
 
 impl Job {
-    fn start(pid: u32, action: Action) -> std::io::Result<Self> {
+    fn start(
+        pid: u32,
+        action: Action,
+        pending: VecDeque<(Action, Instant)>,
+    ) -> std::io::Result<Self> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = cancelled.clone();
         let handle = thread::Builder::new().spawn(move || player::send(pid, action, &flag))?;
@@ -39,11 +46,22 @@ impl Job {
             handle,
             cancelled,
             deadline: Instant::now() + Duration::from_secs(5),
+            pending,
         })
     }
 
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+    }
+
+    fn enqueue(&mut self, action: Action) {
+        if self.action.is_adjustment()
+            && action.is_adjustment()
+            && !self.cancelled.load(Ordering::Acquire)
+            && self.pending.len() < 12
+        {
+            self.pending.push_back((action, Instant::now()));
+        }
     }
 }
 
@@ -231,13 +249,22 @@ impl App {
             return;
         };
         if job.handle.is_finished() {
-            let job = self.job.take().unwrap();
+            let mut job = self.job.take().unwrap();
             let reply = job
                 .handle
                 .join()
                 .unwrap_or(Err("Не удалось выполнить команду."));
-            if !job.cancelled.load(Ordering::Acquire) {
-                self.result(reply);
+            if job.cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            self.result(reply);
+            job.pending.retain(|&(action, pressed)| {
+                pressed.elapsed() < MAX_ADJUSTMENT_AGE && self.view.settings.is_active(action)
+            });
+            if reply.is_ok()
+                && let Some((action, _)) = job.pending.pop_front()
+            {
+                self.start(action, job.pending);
             }
         } else if Instant::now() >= job.deadline && !job.cancelled.load(Ordering::Acquire) {
             job.cancel();
@@ -249,14 +276,19 @@ impl App {
         if self.job.is_some() {
             self.monitor();
         }
-        if self.job.is_some()
-            || !self.view.settings.is_active(action)
-            || self.view.recording.is_some()
-        {
+        if !self.view.settings.is_active(action) || self.view.recording.is_some() {
             return;
         }
+        if let Some(job) = &mut self.job {
+            job.enqueue(action);
+            return;
+        }
+        self.start(action, VecDeque::new());
+    }
+
+    fn start(&mut self, action: Action, pending: VecDeque<(Action, Instant)>) {
         if let Some(player) = &self.player {
-            match Job::start(player.pid, action) {
+            match Job::start(player.pid, action, pending) {
                 Ok(job) => self.job = Some(job),
                 Err(_) => self.result(Err("Не удалось запустить обработку команды.")),
             }
@@ -513,9 +545,58 @@ impl Drop for App {
 }
 
 #[cfg(test)]
+#[path = "../tests/fixture/mod.rs"]
+mod fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    #[ignore = "Requires Electron"]
+    fn rapid_adjustments_are_ordered_and_stale_inputs_are_skipped() {
+        use Action::*;
+        use std::os::windows::io::AsHandle;
+        let fixture = fixture::Fixture::new("bar");
+        let mut app = App::new(PathBuf::new(), false).unwrap();
+        app.player = Some(Player {
+            pid: fixture.child.id(),
+            process: fixture.child.as_handle().try_clone_to_owned().unwrap(),
+        });
+        app.view.settings.present.fill(true);
+        for action in [
+            VolumeUp,
+            VolumeUp,
+            VolumeUp,
+            VolumeDown,
+            SeekForward,
+            SeekBackward,
+        ] {
+            app.send(action);
+        }
+        let job = app.job.as_mut().unwrap();
+        job.pending
+            .push_back((VolumeDown, Instant::now() - MAX_ADJUSTMENT_AGE));
+        job.enqueue(PlayPause);
+        job.enqueue(SeekBackward);
+        app.view.settings.enabled[SeekBackward as usize] = false;
+        fixture::wait_until(|| {
+            app.monitor();
+            app.job.is_none()
+        });
+        assert!(app.view.key_error.is_empty(), "{}", app.view.key_error);
+        let expected = concat!(
+            "ready\n",
+            "player Управление громкостью 0.71\n",
+            "player Управление громкостью 0.76\n",
+            "player Управление громкостью 0.81\n",
+            "player Управление громкостью 0.76\n",
+            "player Управление таймкодом 40\n",
+        );
+        fixture::wait_until(|| fixture.events().len() >= expected.len());
+        assert_eq!(fixture.events(), expected);
+    }
 
     #[test]
     fn adding_an_action_with_a_reused_key_waits_for_a_new_shortcut() {

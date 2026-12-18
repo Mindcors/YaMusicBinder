@@ -20,6 +20,10 @@ const EMPTY: usize = START + 1;
 pub const COUNT: usize = EMPTY + 1;
 pub const CONTENT_TOP: f32 = 124.;
 
+pub fn pinned(id: usize) -> bool {
+    matches!(id, MINIMIZE | HIDE | HEADING | MANAGE)
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub struct View {
     pub settings: Settings,
@@ -40,8 +44,8 @@ impl View {
             for action in self.settings.actions() {
                 order.extend([ROW + action as usize, SWITCH + action as usize]);
             }
+            order.extend([MODE + self.mode as usize, TRAY]);
         }
-        order.extend([MODE + self.mode as usize, TRAY]);
         order
     }
 
@@ -177,8 +181,8 @@ impl Page {
             let i = action as usize;
             if view.managing {
                 let w = if width < 404. { 44. } else { 118. };
-                areas[CHANGE + i] = Area::new(width - 34. - w, y + 10., w, 44.);
-                y += 65.;
+                areas[CHANGE + i] = Area::new(width - 34. - w, y + 2., w, 44.);
+                y += 49.;
                 return None;
             }
             let present = view.settings.present[i];
@@ -193,6 +197,12 @@ impl Page {
                 areas[SWITCH + i] = Area::new(28. + row_width, y + top, 64., 44.);
             }
             y += row.height + 1.;
+            if view.recording == Some(action) && !view.key_error.is_empty() {
+                let width = inner - 40.;
+                let height = fonts.height(dc, &view.key_error, width);
+                areas[KEY_ERROR] = Area::new(44., y + 4., width, height);
+                y += height + 12.;
+            }
             Some(row)
         });
         if !view.managing && rows.iter().all(Option::is_none) {
@@ -211,7 +221,22 @@ impl Page {
             *y += h;
             area
         };
-        areas[KEY_ERROR] = error(&mut y, &view.key_error);
+        if areas[KEY_ERROR].height == 0. {
+            areas[KEY_ERROR] = error(&mut y, &view.key_error);
+        }
+        if view.managing {
+            return Self {
+                view,
+                fonts,
+                scale,
+                width,
+                height: y + 24.,
+                areas,
+                rows,
+                commands,
+                startup: Area::default(),
+            };
+        }
         y += 24.;
         areas[START] = Area::new(24., y, inner, 27.);
         y += 39.;
@@ -244,6 +269,15 @@ impl Page {
         }
     }
 
+    pub fn focus_area(&self, id: usize) -> Area {
+        let mut area = self.areas[id];
+        let warning = self.areas[KEY_ERROR];
+        if warning.height > 0. && self.view.recording.is_some_and(|a| id == ROW + a as usize) {
+            area.height = warning.y + warning.height + 8. - area.y;
+        }
+        area
+    }
+
     pub fn background(&self, c: &Canvas<'_>, scroll: f32) {
         c.clear(BACKGROUND);
         for (panel, radius) in [(self.commands, 16.), (self.startup, 14.)] {
@@ -273,7 +307,7 @@ impl Page {
                     if present { TEXT } else { MUTED },
                     DT_LEFT,
                 );
-                button.y - 10.
+                button.y - 2.
             } else {
                 self.areas[ROW + i].y
             };
@@ -285,7 +319,10 @@ impl Page {
                 );
             }
         }
-        let y = 14. - scroll;
+        if scroll > 0. {
+            c.rect(Area::new(0., 0., self.width, CONTENT_TOP), 0., BACKGROUND);
+        }
+        let y = 14.;
         c.circle(24., y, 24., ACCENT);
         for (i, (a, b)) in [(12., 15.), (8., 17.), (5., 19.), (7., 16.), (10., 13.)]
             .into_iter()
@@ -300,7 +337,7 @@ impl Page {
         }
         c.text(
             "YaMusicBinder",
-            Area::new(58., -scroll, self.width - 152., 52.),
+            Area::new(58., 0., self.width - 152., 52.),
             Face::Strong,
             TEXT,
             DT_LEFT,
@@ -314,6 +351,8 @@ impl Page {
         c.clear(BACKGROUND);
         let panel = match id {
             ROW..MODE | CHANGE..STATUS | EMPTY => Some((self.commands, 16.)),
+            STATUS => None,
+            KEY_ERROR if self.view.recording.is_some() => Some((self.commands, 16.)),
             MODE..TRAY => Some((self.startup, 14.)),
             _ => None,
         };
@@ -586,70 +625,135 @@ fn trash(c: &Canvas<'_>, color: Color) {
 }
 
 fn icon(c: &Canvas<'_>, action: Action, x: f32, y: f32, enabled: bool) {
-    let path = Path::new();
-    if matches!(action, Action::Like | Action::Dislike) {
-        path.curve(
-            (x + 12., y + 21.),
-            (x + 9., y + 18.3),
-            (x + 2., y + 14.),
-            (x + 2., y + 8.2),
-        );
-        path.curve(
-            (x + 2., y + 8.2),
-            (x + 2., y + 3.2),
-            (x + 8., y + 1.3),
-            (x + 12., y + 5.9),
-        );
-        path.curve(
-            (x + 12., y + 5.9),
-            (x + 16., y + 1.3),
-            (x + 22., y + 3.2),
-            (x + 22., y + 8.2),
-        );
-        path.curve(
-            (x + 22., y + 8.2),
-            (x + 22., y + 14.),
-            (x + 15., y + 18.3),
-            (x + 12., y + 21.),
-        );
-        c.fill(
-            &path,
-            if enabled && action == Action::Like {
-                ACCENT
-            } else {
-                MUTED
-            },
-        );
-        if action == Action::Dislike {
-            c.line(
-                [
-                    (x + 12., y + 3.),
-                    (x + 10.7, y + 12.),
-                    (x + 13.5, y + 12.8),
-                    (x + 12., y + 22.),
-                ],
-                PANEL,
-                2.2,
-            );
+    let p = |u: f32, v: f32| (x + u, y + v);
+    let shape = |points: &[(f32, f32)]| {
+        let path = Path::new();
+        for pair in points.windows(2) {
+            path.line(pair[0], pair[1]);
         }
-    } else {
-        let at = |u: f32, v: f32| (x + if action == Action::Next { 24. - u } else { u }, y + v);
-        c.rect(
-            Area::new(
-                at(if action == Action::Next { 6. } else { 3. }, 0.).0,
-                y + 4.,
-                3.,
-                16.,
-            ),
-            1.,
-            MUTED,
-        );
-        path.curve(at(8., 13.), at(6.5, 12.), at(6.5, 12.), at(8., 11.));
-        path.line(at(8., 11.), at(19., 4.2));
-        path.curve(at(19., 4.2), at(21., 3.), at(21., 4.), at(21., 5.5));
-        path.line(at(21., 5.5), at(21., 18.5));
-        path.curve(at(21., 18.5), at(21., 20.), at(21., 21.), at(19., 19.8));
-        path.line(at(19., 19.8), at(8., 13.));
         c.fill(&path, MUTED);
+    };
+    match action {
+        Action::PlayPause => {
+            shape(&[p(2., 4.), p(13., 12.), p(2., 20.)]);
+            for dx in [15., 20.] {
+                c.rect(Area::new(x + dx, y + 5., 2.5, 14.), 1., MUTED);
+            }
+        }
+        Action::VolumeUp | Action::VolumeDown | Action::Mute => {
+            shape(&[
+                p(2., 8.),
+                p(6., 8.),
+                p(12., 3.5),
+                p(12., 20.5),
+                p(6., 16.),
+                p(2., 16.),
+            ]);
+            if action == Action::Mute {
+                c.line([p(15.5, 9.), p(21.5, 15.)], MUTED, 1.8);
+                c.line([p(15.5, 15.), p(21.5, 9.)], MUTED, 1.8);
+            } else {
+                c.line([p(15., 12.), p(22., 12.)], MUTED, 1.8);
+                if action == Action::VolumeUp {
+                    c.line([p(18.5, 8.5), p(18.5, 15.5)], MUTED, 1.8);
+                }
+            }
+        }
+        Action::SeekBackward | Action::SeekForward => {
+            let dx = if action == Action::SeekForward {
+                10.
+            } else {
+                -10.
+            };
+            for start in [12., 12. - dx] {
+                shape(&[p(start, 5.), p(start + dx, 12.), p(start, 19.)]);
+            }
+        }
+        Action::Shuffle => {
+            c.line([p(3., 6.), p(6., 6.), p(16., 18.), p(21., 18.)], MUTED, 2.);
+            c.line([p(3., 18.), p(6., 18.), p(9., 14.5)], MUTED, 2.);
+            c.line([p(13.5, 9.), p(16., 6.), p(21., 6.)], MUTED, 2.);
+            for dy in [6., 18.] {
+                c.line([p(18., dy - 3.), p(21., dy), p(18., dy + 3.)], MUTED, 2.);
+            }
+        }
+        Action::Repeat => {
+            c.line([p(3., 11.), p(3., 9.), p(5.5, 6.5), p(20., 6.5)], MUTED, 2.);
+            c.line([p(17., 3.5), p(20., 6.5), p(17., 9.5)], MUTED, 2.);
+            c.line(
+                [p(21., 13.), p(21., 15.), p(18.5, 17.5), p(4., 17.5)],
+                MUTED,
+                2.,
+            );
+            c.line([p(7., 14.5), p(4., 17.5), p(7., 20.5)], MUTED, 2.);
+        }
+        Action::Like | Action::Dislike => {
+            let path = Path::new();
+            path.curve(
+                (x + 12., y + 21.),
+                (x + 9., y + 18.3),
+                (x + 2., y + 14.),
+                (x + 2., y + 8.2),
+            );
+            path.curve(
+                (x + 2., y + 8.2),
+                (x + 2., y + 3.2),
+                (x + 8., y + 1.3),
+                (x + 12., y + 5.9),
+            );
+            path.curve(
+                (x + 12., y + 5.9),
+                (x + 16., y + 1.3),
+                (x + 22., y + 3.2),
+                (x + 22., y + 8.2),
+            );
+            path.curve(
+                (x + 22., y + 8.2),
+                (x + 22., y + 14.),
+                (x + 15., y + 18.3),
+                (x + 12., y + 21.),
+            );
+            c.fill(
+                &path,
+                if enabled && action == Action::Like {
+                    ACCENT
+                } else {
+                    MUTED
+                },
+            );
+            if action == Action::Dislike {
+                c.line(
+                    [
+                        (x + 12., y + 3.),
+                        (x + 10.7, y + 12.),
+                        (x + 13.5, y + 12.8),
+                        (x + 12., y + 22.),
+                    ],
+                    PANEL,
+                    2.2,
+                );
+            }
+        }
+        Action::Previous | Action::Next => {
+            let path = Path::new();
+            let at = |u: f32, v: f32| (x + if action == Action::Next { 24. - u } else { u }, y + v);
+            c.rect(
+                Area::new(
+                    at(if action == Action::Next { 6. } else { 3. }, 0.).0,
+                    y + 4.,
+                    3.,
+                    16.,
+                ),
+                1.,
+                MUTED,
+            );
+            path.curve(at(8., 13.), at(6.5, 12.), at(6.5, 12.), at(8., 11.));
+            path.line(at(8., 11.), at(19., 4.2));
+            path.curve(at(19., 4.2), at(21., 3.), at(21., 4.), at(21., 5.5));
+            path.line(at(21., 5.5), at(21., 18.5));
+            path.curve(at(21., 18.5), at(21., 20.), at(21., 21.), at(19., 19.8));
+            path.line(at(19., 19.8), at(8., 13.));
+            c.fill(&path, MUTED);
+        }
     }
 }

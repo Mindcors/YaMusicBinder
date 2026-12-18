@@ -9,12 +9,47 @@ pub enum Action {
     Dislike,
     Previous,
     Next,
+    PlayPause,
+    VolumeUp,
+    VolumeDown,
+    Mute,
+    SeekBackward,
+    SeekForward,
+    Shuffle,
+    Repeat,
 }
 
 pub type ActionMap<T> = [T; Action::ALL.len()];
 
 impl Action {
-    pub const ALL: [Self; 4] = [Self::Like, Self::Dislike, Self::Previous, Self::Next];
+    pub const ALL: [Self; 12] = [
+        Self::Like,
+        Self::Dislike,
+        Self::Previous,
+        Self::Next,
+        Self::PlayPause,
+        Self::VolumeUp,
+        Self::VolumeDown,
+        Self::Mute,
+        Self::SeekBackward,
+        Self::SeekForward,
+        Self::Shuffle,
+        Self::Repeat,
+    ];
+
+    pub fn initially_present(self) -> bool {
+        matches!(
+            self,
+            Self::Like | Self::Dislike | Self::Previous | Self::Next
+        )
+    }
+
+    pub fn is_adjustment(self) -> bool {
+        matches!(
+            self,
+            Self::VolumeUp | Self::VolumeDown | Self::SeekBackward | Self::SeekForward
+        )
+    }
 
     pub fn default_key(self) -> u16 {
         match self {
@@ -22,6 +57,14 @@ impl Action {
             Self::Dislike => VK_D,
             Self::Previous => VK_LEFT,
             Self::Next => VK_RIGHT,
+            Self::PlayPause => VK_P,
+            Self::VolumeUp => VK_UP,
+            Self::VolumeDown => VK_DOWN,
+            Self::Mute => VK_M,
+            Self::SeekBackward => VK_J,
+            Self::SeekForward => VK_L,
+            Self::Shuffle => VK_S,
+            Self::Repeat => VK_R,
         }
     }
 
@@ -31,6 +74,14 @@ impl Action {
             Self::Dislike => "Не нравится",
             Self::Previous => "Предыдущий трек",
             Self::Next => "Следующий трек",
+            Self::PlayPause => "Пуск / пауза",
+            Self::VolumeUp => "Громче",
+            Self::VolumeDown => "Тише",
+            Self::Mute => "Без звука",
+            Self::SeekBackward => "На 10 с назад",
+            Self::SeekForward => "На 10 с вперёд",
+            Self::Shuffle => "Перемешать",
+            Self::Repeat => "Режим повтора",
         }
     }
 }

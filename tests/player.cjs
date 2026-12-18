@@ -14,6 +14,10 @@ app.whenReady().then(async () => {
     ipcMain.on('button', (_, name) => log(name))
     const buttons = '<button aria-pressed="false">Нравится</button><button aria-pressed="false">Не нравится</button>'
         + '<button>Предыдущая песня</button><button>Следующая песня</button>'
+        + '<button>Воспроизведение</button><button>Выключить звук</button>'
+        + '<button aria-pressed="false">В случайном порядке</button><button>Повтор</button>'
+        + '<input aria-label="Управление громкостью" type="range" min="0" max="1" step="0.01" value="0.66">'
+        + '<input aria-label="Управление таймкодом" aria-valuetext="30 секунд / 3 минуты" type="range" min="0" max="180" value="30">'
     const playerBar = process.argv[3] === 'bar'
         ? `<section aria-labelledby="name"><div><h3 id="name">Плеер</h3><div>${buttons}</div></div></section>`
         : `<section aria-label="Плеер" role="region">${buttons}</section>`

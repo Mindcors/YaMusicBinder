@@ -81,6 +81,9 @@ fn action_buttons_follow_the_current_list_and_keyboard_order() {
     view.managing = true;
     view.settings.present.fill(true);
     window.update(&view);
+    assert!(!window.visible(TRAY));
+    assert!(!window.visible(MODE));
+    assert!(!view.tab_order().contains(&MODE));
     let height = || PAGE.with_borrow(|p| p.as_ref().unwrap().height);
     let full = height();
     for action in Action::ALL {
@@ -179,6 +182,85 @@ fn arrows_wrap_in_the_action_list_and_escape_returns_focus_to_the_plus() {
     assert!(matches!(press(CHANGE, VK_ESCAPE), Event::Cancel));
     view.managing = false;
     window.update(&view);
+    assert_eq!(unsafe { GetFocus() }, window.controls[MANAGE]);
+}
+
+#[test]
+fn scrolling_keeps_the_editor_and_window_buttons_in_reach() {
+    let mut view = View {
+        managing: true,
+        ..View::default()
+    };
+    let window = Window::new(view.clone(), None).unwrap();
+    let scale = PAGE.with_borrow(|p| p.as_ref().unwrap().scale);
+    let pixels = |n: f32| (n * scale).round() as i32;
+    let bounds = |id: usize| {
+        let mut rect = RECT::default();
+        assert_ne!(unsafe { GetWindowRect(window.controls[id], &mut rect) }, 0);
+        rect
+    };
+    let info = SCROLLINFO {
+        cbSize: size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_PAGE,
+        nPage: pixels(400.) as u32,
+        ..Default::default()
+    };
+    unsafe { SetScrollInfo(window.hwnd, SB_VERT, &info, 0) };
+    let header = || [MINIMIZE, HIDE, MANAGE].map(|id| bounds(id).top);
+    let before = header();
+    let first = bounds(CHANGE).top;
+    window.set_scroll(pixels(30.));
+    assert_eq!(header(), before);
+    assert_eq!(bounds(CHANGE).top, first - pixels(30.));
+    let mut region = RECT::default();
+    assert_ne!(
+        unsafe { GetWindowRgnBox(window.controls[CHANGE], &mut region) },
+        0
+    );
+    assert!((region.top - pixels(24.)).abs() <= 1);
+    window.focus(STATUS - 1);
+    assert_eq!(header(), before);
+    assert!(window.clipped[CHANGE].get());
+    assert!(!window.clipped[STATUS - 1].get());
+    window.focus(CHANGE);
+    assert!(!window.clipped[CHANGE].get());
+    window.focus(STATUS - 1);
+    view.managing = false;
+    window.update(&view);
+    assert_eq!(scroll_info(window.hwnd).nPos, 0);
+    assert!(window.clipped.iter().all(|c| !c.get()));
+}
+
+#[test]
+fn shortcut_conflict_is_next_to_the_affected_action() {
+    let mut view = View {
+        managing: true,
+        ..View::default()
+    };
+    view.settings.present.fill(true);
+    let i = Action::VolumeDown as usize;
+    view.settings.present[i] = false;
+    let window = Window::new(view.clone(), None).unwrap();
+    window.focus(CHANGE + i);
+    view.managing = false;
+    view.recording = Some(Action::VolumeDown);
+    view.key_error = "Эти клавиши уже назначены другой команде. Выберите другие.".into();
+    window.update(&view);
+    assert_eq!(unsafe { GetFocus() }, window.controls[ROW + i]);
+    let bottom = PAGE.with_borrow(|slot| {
+        let page = slot.as_ref().unwrap();
+        let row = page.areas[ROW + i];
+        let focus = page.focus_area(ROW + i);
+        assert!(focus.height > row.height);
+        assert_eq!(focus.y + focus.height, page.areas[ROW + i + 1].y);
+        focus.pixels(page.scale).bottom
+    });
+    let info = scroll_info(window.hwnd);
+    assert!(bottom <= info.nPos + info.nPage as i32);
+    view.key_error.clear();
+    view.recording = None;
+    window.update(&view);
+    assert!(!window.visible(ROW + i));
     assert_eq!(unsafe { GetFocus() }, window.controls[MANAGE]);
 }
 
@@ -309,13 +391,24 @@ fn render() {
     snapshot("main-2x", standard.clone(), 2., 504.);
     let mut actions = standard;
     actions.managing = true;
-    actions.settings.present[..4].copy_from_slice(&[true, false, false, true]);
     snapshot("actions", actions.clone(), 1., 504.);
     snapshot("actions-175", actions.clone(), 1.75, 504.);
     snapshot("actions-narrow", actions.clone(), 1., 320.);
     actions.settings.present.fill(true);
     snapshot("actions-full", actions.clone(), 1., 504.);
     actions.managing = false;
+    snapshot("all-shortcuts", actions.clone(), 1., 504.);
+    snapshot("all-narrow", actions.clone(), 1.25, 320.);
+    actions.settings.present.fill(false);
+    for action in [
+        Action::PlayPause,
+        Action::VolumeUp,
+        Action::VolumeDown,
+        Action::Mute,
+    ] {
+        actions.settings.present[action as usize] = true;
+    }
+    snapshot("playback", actions.clone(), 1., 504.);
     actions.settings.present.fill(false);
     actions.settings.present[..4].copy_from_slice(&[true, false, false, true]);
     snapshot("two", actions.clone(), 1., 504.);

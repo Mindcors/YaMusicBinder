@@ -22,7 +22,7 @@ const DEFAULT_FLAGS: u32 = MOD_CONTROL | MOD_ALT;
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            present: [true; Action::ALL.len()],
+            present: Action::ALL.map(Action::initially_present),
             enabled: [true; Action::ALL.len()],
             keys: Action::ALL.map(|action| Shortcut::new(DEFAULT_FLAGS, action.default_key())),
         }
@@ -276,7 +276,7 @@ mod tests {
         assert_eq!(Settings::load(&path).unwrap(), Settings::default());
         fs::write(&path, r#"{"Like":{"Modifiers":"Alt, Control","Key":"Left"},"Dislike":{"Modifiers":"None","Key":"NumPad0"},"Enabled":true}"#).unwrap();
         let data = Settings::load(&path).unwrap();
-        assert_eq!(data.present, [true; Action::ALL.len()]);
+        assert_eq!(data.present, Action::ALL.map(Action::initially_present));
         assert_eq!(data.enabled, [true; Action::ALL.len()]);
         assert_eq!(data.keys[0].key, VK_LEFT);
         assert_eq!(data.keys[2].modifiers, DEFAULT_FLAGS | MOD_SHIFT);
@@ -289,6 +289,48 @@ mod tests {
         assert_eq!(Settings::load(&path).unwrap(), next);
         fs::write(&path, b"{}").unwrap();
         assert!(Settings::load(&path).is_err());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn existing_profiles_keep_only_selected_commands_and_can_add_every_new_action() {
+        let path = env::temp_dir().join(format!(
+            "YaMusicBinder.playback.{}.json",
+            std::process::id()
+        ));
+        fs::write(
+            &path,
+            r#"{
+            "Like":{"Modifiers":"Alt, Control","Key":"P"},
+            "Dislike":{"Modifiers":"None","Key":"F6","Present":false},
+            "Previous":{"Modifiers":"None","Key":"F7","Enabled":false},
+            "Next":{"Modifiers":"Alt","Key":"F8"},
+            "Version":1
+        }"#,
+        )
+        .unwrap();
+        let mut settings = Settings::load(&path).unwrap();
+        assert_eq!(
+            settings.actions().collect::<Vec<_>>(),
+            [Action::Like, Action::Previous, Action::Next]
+        );
+        assert_eq!(settings.active_keys().iter().flatten().count(), 2);
+        assert!(
+            settings
+                .assign(Action::PlayPause, settings.keys[Action::PlayPause as usize])
+                .is_err()
+        );
+        settings = settings
+            .assign(Action::PlayPause, Shortcut::new(MOD_ALT, VK_P))
+            .unwrap();
+        for (i, action) in Action::ALL.into_iter().enumerate() {
+            assert_eq!(action as usize, i);
+            settings = settings.assign(action, settings.keys[i]).unwrap();
+            settings.enabled[i] = i % 2 == 0;
+        }
+        assert_eq!(settings.actions().count(), Action::ALL.len());
+        settings.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap(), settings);
         fs::remove_file(path).unwrap();
     }
 
